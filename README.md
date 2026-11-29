@@ -28,3 +28,26 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory build/web
 In the repository's **Settings → Pages**, set **Build and deployment → Source** to **GitHub Actions**. Run **Godot Web** from the **Actions** tab, or push to `main` after enabling Pages. The deployment job reports the live URL. Pull requests run the same checks and produce a downloadable Web build.
 
 The workflow pins Godot and its export templates to 4.7.2 and verifies both release files before use. Keep all exported files together when hosting under a project subpath. Browser saves are local to the published site's origin and browser profile.
+
+## Mobile controls
+
+A narrow window switches to the portrait layout. Use **Station** to trade and hold the sign, **Build** for shops and road work, and **Manage** for access and towing. In Build, select a tool, tap a grid square to preview it, then tap **Confirm**. Use **View field** to switch plots and **Zoom in** to inspect eight tiles around the selected square. Rotating between portrait and landscape clears the current hold and unconfirmed placement.
+
+## Progression and balance
+
+Open [the expansion roadmap](docs/progression-roadmap.md) for the complete design coverage, architecture decisions, staged implementation and current changelog. Open **Manage** in the game to preview sign, billboard, campaign and recovery investments. Select the same investment again to confirm the displayed price.
+
+Run the deterministic balance comparison with:
+
+```sh
+godot --headless --script tests/progression_simulation.gd
+```
+
+The map fills the game window, and **Settings → Full screen** can request browser or native fullscreen. In construction, use the plot arrows and **More builds** to access additional businesses and landmarks. Select any reserved landmark plot to fund its next phase. **Manage → Portfolio** holds corporate and freight milestones, and **Vehicle collection** records special traffic.
+
+The developed-world regression and stress fixture uses a separate data directory:
+
+```sh
+empire_data=$(mktemp -d)
+XDG_DATA_HOME="$empire_data" godot --headless --script tests/empire.gd
+```

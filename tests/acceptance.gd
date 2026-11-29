@@ -36,6 +36,32 @@ func _run() -> void:
 	model.settle_offline(25200.0)
 	check(model.connected_bays() == 0 and model.earnings(false) == 0, "15-hour closure")
 
+	var fresh := Economy.new()
+	fresh.cash = 1000000.0
+	check(fresh.invest("sign") and fresh.sign_message == "painted", "Sign investment progresses to the next tier")
+	check(fresh.demand(false) == 4.0 and fresh.demand(true) == 10.0, "Handheld upgrade changes active demand only")
+	check(fresh.invest("billboard") and fresh.demand(false) == 6.0, "Billboard changes passive demand")
+	check(fresh.invest("campaign"), "Local campaign starts")
+	var campaign_time := fresh.campaign_remaining
+	var campaign_offline := fresh.offline_report(20.0)
+	check(fresh.campaign_remaining == campaign_time and is_equal_approx(campaign_offline.customers, 0.1), "Offline time never spends a campaign or uses its demand")
+	fresh.advance(campaign_time + 1.0, false)
+	check(fresh.campaign_remaining == 0.0 and fresh.demand(false) == 6.0, "Campaign expires at the foreground boundary")
+	check(not fresh.invest("billboard"), "Repeating a unique investment does not debit")
+	var report_model := Economy.new()
+	var receipt := report_model.offline_report(28800.0)
+	check(is_equal_approx(receipt.customers, 96.0) and receipt.abandoned == 6, "Receipt counts productive visits and new abandoned vehicles")
+	var automated := Economy.new()
+	automated.cash = 50000.0
+	check(automated.invest("recovery"), "Tow truck is purchasable")
+	var managed := automated.offline_report(86400.0)
+	var manual := Economy.new().offline_report(86400.0)
+	check(managed.recovered > 0 and managed.earnings > manual.earnings, "Automated towing improves long absences")
+	check(manual.congestion_at >= 0.0, "Offline report records first congestion boundary")
+	var resumed_recovery := Economy.new()
+	resumed_recovery.restore(automated.snapshot())
+	check(resumed_recovery.recovery_level == 1 and resumed_recovery.lifetime_recovered == automated.lifetime_recovered, "Automation and lifetime metrics persist")
+
 	var station = load("res://main.tscn").instantiate()
 	root.add_child(station)
 	station.has_focus = true
@@ -68,8 +94,8 @@ func _run() -> void:
 	station._spin_input("key", true)
 	station._spin_input("key", false)
 	check(station.hold.active, "Toggle stays active on release")
-	station.economy = Economy.new()
 	station._set_visible(false)
+	station.economy = Economy.new()
 	check(not station.hold.active, "Hiding clears toggle too")
 	station.offline_since = Time.get_unix_time_from_system() - 28800.0
 	station.settled_at = station.offline_since
@@ -96,5 +122,43 @@ func _run() -> void:
 	reloaded._select_build("coffee")
 	reloaded._edit(Vector2i(10, 2))
 	check(is_equal_approx(reloaded.economy.cash, paid), "Overlapping placement does not debit")
+	reloaded.economy.cash = 100000.0
+	reloaded._select_build("fast_food")
+	reloaded._edit(Vector2i(12, 2))
+	check(is_equal_approx(reloaded.economy.earnings(false), 1565.60), "Connected Cluck Lane serves food")
+	reloaded._select_build("luxury")
+	reloaded._edit(Vector2i(0, 2))
+	check(is_equal_approx(reloaded.economy.earnings(false), 1997.60), "Connected atelier earns luxury sales")
+	var reopened = load("res://main.tscn").instantiate()
+	root.add_child(reopened)
+	check(reopened.economy.levels.fast_food == 1 and reopened.economy.levels.luxury == 1, "New shop types survive save/reload")
+	check(is_equal_approx(reopened.economy.earnings(false), 1997.60), "Reopened shops retain connected capacity")
+	var phone = preload("res://phone_layout.gd")
+	check(phone.portrait_size(Vector2i(390, 844)) == phone.SIZE, "Phone selects portrait layout")
+	check(phone.portrait_size(Vector2i(844, 390)) == Vector2i(1100, 680), "Rotation selects landscape layout")
+	reopened.portrait = true
+	reopened._set_page(false, true)
+	reopened._select_build("road")
+	var tile := Vector2i(15, 2)
+	var screen_point: Vector2 = phone.GRID.position + (Vector2(tile) + Vector2(0.5, 0.5)) * 25
+	reopened._phone_map_input(screen_point)
+	check(reopened.selected_tile == tile and not reopened.layout.roads.has(tile), "A phone tap selects without purchasing")
+	reopened._confirm_tile()
+	check(reopened.layout.roads.has(tile), "Confirm commits a phone placement")
+	reopened._request_purchase("field")
+	check(not reopened.layout.field_owned, "Selecting the field shows a quote without purchasing")
+	reopened._confirm_tile()
+	check(reopened.layout.field_owned and reopened.phone_plot == 1, "Confirm buys and displays the field")
+	reopened.economy.cash = 100000.0
+	reopened._invest("recovery")
+	reopened._settle(24 * 3600.0)
+	check(reopened.blocked_bays.size() == reopened.economy.abandoned, "Recovery and abandonment reconcile physical bay assignments")
+	check(reopened.receipt_metrics.recovered > 0, "Receipt records tows performed while away")
+	var before_preview: float = reopened.economy.cash
+	reopened._select_investment("billboard")
+	check(not reopened.economy.billboard and reopened.economy.cash == before_preview, "Preview never charges for an investment")
+	reopened._select_investment("billboard")
+	check(reopened.economy.billboard, "Second press commits the quoted investment")
+
 	print("Motorway Tycoon acceptance failures: ", failures)
 	quit(1 if failures else 0)

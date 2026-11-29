@@ -43,6 +43,8 @@ jobs:
           godot --headless --editor --import --quit
           test_data="$(mktemp -d)"
           XDG_DATA_HOME="$test_data" godot --headless --script tests/acceptance.gd
+          empire_data="$(mktemp -d)"
+          XDG_DATA_HOME="$empire_data" godot --headless --script tests/empire.gd
 
       - name: Export single-threaded Web build
         shell: bash
