@@ -77,7 +77,6 @@ var has_focus := true
 var last_ticks := 0
 var last_save := 0
 var offline_since := 0.0
-var arrival_phase := 0.78
 var road_phase := 0.0
 var next_car_color: Color = PALETTE[2]
 var clock := 0.0
@@ -111,11 +110,9 @@ var catalogue_page := 0
 var catalogue_confirm := ""
 var catalogue_entries: Array[Dictionary] = []
 var project_index := -1
-var next_special_vehicle := ""
 var audio := StationAudio.new()
 var camera := StationCamera.new()
 var focus_car := -1
-var next_visit_id := 0
 var follow_enabled := false
 var spotlight := ""
 var towed_sprites: Array[Vector2] = []
@@ -126,6 +123,7 @@ var guide_hidden := false
 var last_edit := {}
 var discovery_message := ""
 var discovery_until := 0.0
+var recent_sales: Array[Dictionary] = []
 var layout_stamp := 0
 var quote_stamp := []
 var cached_quote: Array[String] = []
@@ -141,6 +139,10 @@ func _ready() -> void:
 	economy.vehicles_recovered.connect(_remove_recovered_bays)
 	_load_station()
 	_sync_layout()
+	economy.customer_arrived.connect(_spawn_visit)
+	economy.sale_completed.connect(_on_sale)
+	for visit in economy.visits:
+		_spawn_visit(visit, true)
 	last_ticks = Time.get_ticks_usec()
 	last_save = last_ticks
 	has_focus = DisplayServer.window_is_focused() or DisplayServer.get_name() == "headless"
@@ -186,16 +188,18 @@ func _process(delta: float) -> void:
 		routine_time = 0.0
 	if foreground:
 		clock += delta
+		while not recent_sales.is_empty() and clock - float(recent_sales[0].time) >= 3.0:
+			recent_sales.pop_front()
 		road_phase += delta
 		if road_phase >= 2.25:
 			road_phase = fmod(road_phase, 2.25)
 			cars.append({"t": 0.0, "visit": false, "color": PALETTE.pick_random()})
 		for i in range(cars.size() - 1, -1, -1):
 			var prior := float(cars[i].t)
-			cars[i].t += delta
+			cars[i].t = float(cars[i].trade.age) if cars[i].visit else prior + delta
 			if cars[i].get("id", -1) == focus_car and focus_car >= 0:
 				_visit_cues(cars[i], prior)
-			if cars[i].t > (12.0 if cars[i].visit else 8.7):
+			if cars[i].t >= (B.VISIT_ENDS_AT if cars[i].visit else 8.7):
 				cars.remove_at(i)
 		if last_ticks - last_save >= 2_000_000:
 			_save_station()
@@ -206,22 +210,8 @@ func _advance() -> void:
 	var now := Time.get_ticks_usec()
 	if foreground and last_ticks > 0:
 		var elapsed := (now - last_ticks) / 1_000_000.0
-		var previous := economy.discoveries.size()
 		_expire_unsafe_undo()
 		economy.advance(elapsed, hold.active)
-		if economy.discoveries.size() > previous:
-			next_special_vehicle = str(economy.discoveries.keys().back())
-			discovery_message = "Spotted: " + str(D.VEHICLES[next_special_vehicle].label)
-			discovery_until = clock + 5.0
-		arrival_phase += economy.admissions(hold.active) * elapsed / 60.0
-		while arrival_phase >= 1.0:
-			arrival_phase -= 1.0
-			var visitor := _sample_visitor()
-			var bay := _visit_destination(visitor)
-			var tint := Color("#82c7b0") if visitor == "ev" else next_car_color
-			_spawn_visit(bay, visitor, tint)
-			next_special_vehicle = ""
-			next_car_color = PALETTE.pick_random()
 	last_ticks = now
 
 func _cancel_hold() -> void:
@@ -362,7 +352,7 @@ func _save_station() -> void:
 	var timestamp := Time.get_unix_time_from_system() if foreground else offline_since
 	settled_at = maxf(timestamp, settled_at)
 	data.merge({
-		"at": "%.6f" % settled_at, "layout": layout.snapshot(), "schema": 3, "receipt": receipt, "receipt_metrics": receipt_metrics, "blocked_bays": blocked_bays,
+		"at": "%.6f" % settled_at, "layout": layout.snapshot(), "schema": 4, "receipt": receipt, "receipt_metrics": receipt_metrics, "blocked_bays": blocked_bays,
 		"toggle": hold.toggle, "reduced_motion": reduced_motion, "key": input_binding,
 		"shop_category": shop.category, "shop_affordable": shop.affordable_only,
 		"pinned_build": pinned_build, "guide_step": guide_step, "guide_hidden": guide_hidden,
@@ -889,7 +879,6 @@ func _tow() -> void:
 		last_edit.clear()
 		spotlight = ""
 		tow_started = clock
-		arrival_phase = maxf(arrival_phase, 0.92)
 		audio.play_cue("tow")
 		blocked_bays.clear()
 		economy.disconnected_abandoned = 0
@@ -1322,7 +1311,7 @@ func _draw() -> void:
 	draw_rect(Rect2(0, 70, 1100, 4), Color("#b59160"))
 	draw_texture_rect(UI_ICONS.route, Rect2(44, 18, 52, 52), false)
 	_heading("Motorway Tycoon", 99, 49, 29, CREAM)
-	_hud_panel(Rect2(741, 13, 181, 52), Color("#ead09d"), PAPER_DARK)
+	_hud_panel(Rect2(741, 13, 181, 52), _wallet_paper(Color("#ead09d")), PAPER_DARK)
 	draw_texture(UI_ICONS.coin, Vector2(753, 26))
 	_hud_text(_money(economy.cash), 785, 49, 22, 124, BROWN)
 	if building:
@@ -1364,7 +1353,9 @@ func _draw_world() -> void:
 		if not reduced_motion and not building and car.visit:
 			_draw_visitor(car)
 	if economy.admissions(hold.active) > 0:
-		_car_body(Vector2(lerpf(57, 346, arrival_phase), 183), 0, next_car_color, -1)
+		_car_body(Vector2(lerpf(57, 346, float(economy.arrival_progress.get("motorist", 0.0))), 183), 0, next_car_color, -1)
+	if not building and not managing:
+		_draw_sale_popups()
 	_draw_character()
 	if economy.volunteer_staff:
 		draw_texture(_sprite("crew"), Vector2(350, 221))
@@ -1421,8 +1412,9 @@ func _draw_construction_hud() -> void:
 
 func _draw_roadside_hud() -> void:
 	_hud_panel(Rect2(43, 469, 618, 117), PAPER, PAPER_DARK)
-	_heading("Station earnings", 62, 501, 22, BROWN)
+	_heading("Estimated earnings", 62, 501, 22, BROWN)
 	_text("%s/min" % _money(economy.earnings(hold.active)), 62, 550, 33, GREEN_TEXT)
+	_hud_text(_latest_sale(), 62, 573, 14, 253, GREEN_TEXT)
 	var extra := economy.earnings(true) - economy.earnings(false)
 	var condition := economy.constraint()
 	draw_line(Vector2(325, 488), Vector2(325, 568), PAPER_DARK, 2)
@@ -1468,12 +1460,12 @@ func _car_position(t: float, visit: bool, bay: Vector2) -> Vector2:
 		return Vector2(344, 183).lerp(Vector2(401, 183), ease(t / 0.72, 0.55))
 	if t < 1.85:
 		return Vector2(401, 183).lerp(Vector2(436, 245), smoothstep(0.72, 1.85, t))
-	if t < 4.0:
-		return Vector2(436, 245).lerp(bay, (t - 1.85) / 2.15)
-	if t < 6.0:
+	if t < B.VISIT_PARKED_AT:
+		return Vector2(436, 245).lerp(bay, (t - 1.85) / (B.VISIT_PARKED_AT - 1.85))
+	if t < B.VISIT_LEAVES_AT:
 		return bay
 	if t < 8.0:
-		return bay.lerp(Vector2(631, 245), (t - 6.0) / 2.0)
+		return bay.lerp(Vector2(631, 245), (t - B.VISIT_LEAVES_AT) / (8.0 - B.VISIT_LEAVES_AT))
 	if t < 9.5:
 		return Vector2(631, 245).lerp(Vector2(733, 183), (t - 8.0) / 1.5)
 	return Vector2(733 + (t - 9.5) * 75, 183)
@@ -1655,20 +1647,6 @@ func _draw_station_lots() -> void:
 		if not connected:
 			_text("!", area.get_center().x, area.position.y + 12, 17, AMBER)
 
-func _sample_visitor() -> String:
-	var available := economy.admissions(hold.active)
-	var pick := randf() * available
-	var ev := economy.charging_arrivals()
-	if pick < ev:
-		return "ev"
-	if pick < ev + economy.commercial_arrivals():
-		return "commercial"
-	if pick < ev + economy.commercial_arrivals() + minf(2.0, economy.destination_pull):
-		return "tourist"
-	if economy.reputation.get("luxury", 0) >= 2 and randf() < 0.25:
-		return "luxury"
-	return "commuter" if randf() < economy.commuter_share() else "family"
-
 func _visit_destination(visitor: String) -> Vector2:
 	var reached := layout.connections()
 	var free: Array[Vector2] = []
@@ -1696,38 +1674,31 @@ func _visit_destination(visitor: String) -> Vector2:
 	next_bay = (next_bay + 1) % free.size()
 	return destination
 
-func _visitor_stops(bay: Vector2, visitor: String) -> Array[Vector2]:
+func _visitor_stops(bay: Vector2, basket: Array) -> Array[Vector2]:
 	var reached := layout.connections()
-	var shops: Array[Vector2] = []
-	var preferred: Array[Vector2] = []
-	var favourites: Array = {"ev": ["coffee"], "commuter": ["fuel", "coffee"], "family": ["groceries", "fast_food"], "commercial": ["fuel", "fleet", "warehouse"], "tourist": ["hotel", "cinema", "mall", "convention"], "luxury": ["luxury", "outlet", "grand_hotel"]}[visitor]
+	var shops := {}
 	for lot in _visible_lots(floori(_desktop_plot_origin() / 16.0), 2):
-		if _parking_count(lot.type) > 0 or D.opening_share(lot) <= 0.0 or not layout.connected(lot, reached):
+		if not economy.businesses.has(lot.type) or D.opening_share(lot) <= 0.0 or not layout.connected(lot, reached):
 			continue
 		var area := _tile_rect(layout.footprint(lot.type, lot.tile, lot.rotation))
-		var destination := Vector2(area.get_center().x, area.end.y + 2)
-		shops.append(destination)
-		if lot.type in favourites:
-			preferred.append(destination)
+		var point := Vector2(area.get_center().x, area.end.y + 2)
+		if not shops.has(lot.type) or bay.distance_squared_to(point) < bay.distance_squared_to(shops[lot.type]):
+			shops[lot.type] = point
 	var stops: Array[Vector2] = [bay]
-	if not shops.is_empty():
-		var options := shops if preferred.is_empty() else preferred
-		stops.append(options[next_bay % options.size()])
-		var second := shops[(next_bay + 1) % shops.size()]
-		if shops.size() > 1 and second != stops.back() and next_bay % 3 == 0:
-			stops.append(second)
+	for purchase: Dictionary in basket:
+		stops.append(bay if purchase.kind == "ev" else shops.get(purchase.kind, bay))
 	stops.append(bay)
 	return stops
 
 func _draw_visitor(car: Dictionary) -> void:
 	var time := float(car.t)
-	if time < 4.0 or time >= 6.0:
+	if time < B.VISIT_PARKED_AT or time >= B.VISIT_LEAVES_AT:
 		return
 	var stops: Array[Vector2] = car.stops
 	if stops.size() < 3:
 		return
-	var position_in_route := (time - 4.0) / 2.0 * (stops.size() - 1)
-	var leg := floori(position_in_route)
+	var position_in_route := inverse_lerp(B.VISIT_PARKED_AT, B.VISIT_LEAVES_AT, time) * (stops.size() - 1)
+	var leg := mini(floori(position_in_route), stops.size() - 2)
 	var point := stops[leg].lerp(stops[leg + 1], fmod(position_in_route, 1.0)).floor()
 	draw_rect(Rect2(point + Vector2(-2, -2), Vector2(4, 6)), car.color)
 	draw_rect(Rect2(point + Vector2(-1, -5), Vector2(3, 3)), Color("#e5b88b"))
@@ -1754,7 +1725,7 @@ func _draw_phone() -> void:
 	draw_rect(Rect2(0, 0, 500, 136), FOREST)
 	draw_texture_rect(UI_ICONS.route, Rect2(18, 18, 43, 43), false)
 	_heading("Motorway Tycoon", 72, 50, 27, CREAM)
-	_hud_panel(Rect2(324, 13, 157, 48), PAPER, PAPER_DARK)
+	_hud_panel(Rect2(324, 13, 157, 48), _wallet_paper(PAPER), PAPER_DARK)
 	draw_texture(UI_ICONS.coin, Vector2(333, 26))
 	_hud_text(_money(economy.cash), 361, 47, 19, 110, BROWN)
 	if building:
@@ -1774,7 +1745,7 @@ func _draw_phone() -> void:
 func _draw_phone_station() -> void:
 	_heading("Station", 20, 105, 25, CREAM)
 	_hud_panel(Rect2(18, 139, 464, 109), PAPER, PAPER_DARK)
-	_heading("Station earnings", 37, 168, 19, BROWN)
+	_heading("Estimated earnings", 37, 168, 19, BROWN)
 	_text("%s/min" % _money(economy.earnings(hold.active)), 35, 207, 29, GREEN_TEXT)
 	draw_line(Vector2(252, 155), Vector2(252, 210), PAPER_DARK, 2)
 	_text("Sign bonus", 269, 168, 16, MUTED_INK)
@@ -1782,7 +1753,8 @@ func _draw_phone_station() -> void:
 	var condition := economy.constraint()
 	var status := "%.1f arrivals/min  ·  %d usable bays" % [economy.admissions(hold.active), economy.connected_bays()]
 	var traffic_note := economy.event_label() if economy.event_active() and condition.is_empty() else status if condition.is_empty() else condition
-	_hud_text(traffic_note, 38, 230, 15, 422, MUTED_INK)
+	var sale_note := _latest_sale() if condition.is_empty() else ""
+	_hud_text(traffic_note if sale_note.is_empty() else sale_note, 38, 230, 15, 422, MUTED_INK if sale_note.is_empty() else GREEN_TEXT)
 	_draw_discovery(Rect2(18, 482, 299, 45))
 	_draw_visit_panel(Rect2(18, 544, 464, 63), true)
 	if not receipt.is_empty() or economy.abandoned > 0:
@@ -1999,10 +1971,14 @@ func _catalogue_update() -> void:
 			catalogue_heading.text = "Return receipt"
 			catalogue_note.text = "%s earned · %s. Tow %d cars to free %d connected bays." % [_money(float(receipt_metrics.get("earnings", 0))), _absence_summary(), economy.abandoned, economy.bays]
 			var totals: Dictionary = receipt_metrics.get("income", {})
+			var sales: Dictionary = receipt_metrics.get("sales", {})
 			var sorted := totals.keys()
 			sorted.sort_custom(func(a: String, b: String) -> bool: return float(totals[a]) > float(totals[b]))
 			for kind: String in sorted:
-				catalogue_entries.append({"key": kind, "text": "%s · %s" % ["Contracts and rents" if kind == "enterprise" else _lot_title(kind), _money(float(totals[kind]))], "art": "warehouse" if kind == "enterprise" else kind})
+				var label := _sales_label(kind)
+				if sales.has(kind):
+					label += " · %d %s" % [sales[kind], "sale" if sales[kind] == 1 else "sales"]
+				catalogue_entries.append({"key": kind, "text": "%s · %s" % [label, _money(float(totals[kind]))], "art": "warehouse" if kind == "enterprise" else kind})
 		"project":
 			var lot := layout.lots[project_index]
 			var phase := int(lot.get("phase", 0))
@@ -2371,35 +2347,80 @@ func _cycle_audio(channel: String) -> void:
 		audio.play_cue("till")
 	_save_station()
 
-func _spawn_visit(bay: Vector2, visitor: String, tint: Color) -> void:
-	next_visit_id += 1
-	var vehicle := next_special_vehicle
+func _spawn_visit(visit: Dictionary, restored := false) -> void:
+	var visitor := str(visit.kind)
+	var bay := _visit_destination(visitor)
+	var tint := Color("#82c7b0") if visitor == "ev" else next_car_color
+	next_car_color = PALETTE.pick_random()
+	var vehicle := str(visit.vehicle)
 	if vehicle.is_empty() and visitor == "commercial":
 		vehicle = "hgv"
-	var earnings := economy.forecast(hold.active)
-	var visit_value := (float(earnings.earnings) - float(earnings.enterprise)) / maxf(1.0, float(earnings.arrivals))
-	var car := {
-		"id": next_visit_id, "t": 0.0, "visit": true, "color": tint, "bay": bay,
-		"stops": _visitor_stops(bay, visitor), "vehicle": vehicle, "estimate": visit_value,
-		"responded": hold.active,
-	}
-	cars.append(car)
+	cars.append({
+		"id": visit.id, "t": visit.age, "visit": true, "color": tint, "bay": bay,
+		"stops": _visitor_stops(bay, visit.basket), "vehicle": vehicle, "trade": visit,
+	})
+	if restored:
+		return
 	# Track the first sign-led visit, then keep the same car until it leaves.
-	if (hold.active and guide_step == 0) or (focus_car < 0 and (hold.active or not next_special_vehicle.is_empty())):
-		focus_car = next_visit_id
-	if hold.active and guide_step == 0:
+	if (visit.responded and guide_step == 0) or (focus_car < 0 and (visit.responded or not visit.vehicle.is_empty())):
+		focus_car = visit.id
+	if visit.responded and guide_step == 0:
 		guide_step = 1
-	if not next_special_vehicle.is_empty():
-		audio.play_cue("coach" if next_special_vehicle == "coach" else "classic" if next_special_vehicle in ["classic", "supercar"] else "indicator")
+	if not visit.vehicle.is_empty():
+		discovery_message = "Spotted: " + str(D.VEHICLES[visit.vehicle].label)
+		discovery_until = clock + 5.0
+		audio.play_cue("coach" if visit.vehicle == "coach" else "classic" if visit.vehicle in ["classic", "supercar"] else "indicator")
+
+func _on_sale(visit_id: int, business: String, cents: int) -> void:
+	var sale := {"time": clock, "business": business, "cents": cents}
+	for car in cars:
+		if car.get("id", -2) == visit_id:
+			sale.point = car.stops[int(car.trade.next_purchase)]
+			break
+	recent_sales.append(sale)
+	if recent_sales.size() > 8:
+		recent_sales.pop_front()
+	audio.play_cue("till")
+
+func _wallet_paper(base: Color) -> Color:
+	if recent_sales.is_empty():
+		return base
+	var pulse := clampf(1.0 - (clock - float(recent_sales.back().time)) / 0.65, 0.0, 1.0)
+	return base.lerp(MINT, 0.82 if reduced_motion and pulse > 0.0 else pulse * 0.82)
+
+func _latest_sale() -> String:
+	if recent_sales.is_empty():
+		return ""
+	var sale: Dictionary = recent_sales.back()
+	return "%s  +%s" % [_sales_label(sale.business), _money(sale.cents)]
+
+func _sales_label(kind: String) -> String:
+	if kind == "enterprise":
+		return "Partner sites"
+	return "Petrol" if kind == "fuel" else _lot_title(kind)
+
+func _draw_sale_popups() -> void:
+	var lanes := {}
+	for sale in recent_sales:
+		if not sale.has("point"):
+			continue
+		var point: Vector2 = sale.point
+		var lane := int(lanes.get(point, 0))
+		lanes[point] = lane + 1
+		var rise := minf(17.0, (clock - float(sale.time)) * 11.0) if not reduced_motion else 0.0
+		var label := "+" + _money(sale.cents)
+		var width := BODY_FONT.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x + 16.0
+		var top := point + Vector2(-width / 2.0, -24.0 - rise - 25.0 * lane)
+		draw_rect(Rect2(top, Vector2(width, 23)), FOREST)
+		draw_rect(Rect2(top, Vector2(width, 23)), PAPER_DARK, false, 1.0)
+		_text(label, top.x + 8, top.y + 17, 16, MINT)
 
 func _visit_cues(car: Dictionary, previous: float) -> void:
 	var now := float(car.t)
 	if previous < 0.38 and now >= 0.38:
 		audio.play_cue("indicator")
-	if previous < 4.0 and now >= 4.0:
+	if previous < B.VISIT_PARKED_AT and now >= B.VISIT_PARKED_AT and car.trade.basket.any(func(item: Dictionary) -> bool: return item.kind == "fuel"):
 		audio.play_cue("pump")
-	if previous < 6.0 and now >= 6.0:
-		audio.play_cue("till")
 	if now >= 11.9:
 		focus_car = -1
 		follow_enabled = false
@@ -2417,12 +2438,13 @@ func _tracked_visit() -> Dictionary:
 func _visit_status(car: Dictionary) -> String:
 	var time := float(car.t)
 	if time < 1.9:
-		return "Responded to your sign · turning in" if car.responded else "Visitor turning in"
-	if time < 4.0:
+		return "Responded to your sign · turning in" if car.trade.responded else "Visitor turning in"
+	if time < B.VISIT_PARKED_AT:
 		return "Looking for a bay"
-	if time < 6.0:
-		return "Parked · visiting the shops"
-	return "Average visit: %s · heading out" % _money(car.estimate)
+	var total := int(car.trade.spent)
+	if time < B.VISIT_LEAVES_AT:
+		return "Parked · %s earned" % _money(total) if total > 0 else "Parked · visiting the shops"
+	return "%s earned · heading out" % _money(total) if total > 0 else "No purchase · heading out"
 
 func _toggle_follow() -> void:
 	follow_enabled = not follow_enabled
