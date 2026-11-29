@@ -16,9 +16,16 @@ func _run() -> void:
 	var active := Economy.new()
 	check(is_equal_approx(model.earnings(false), 780.0), "Passive rate is £7.80/min")
 	check(is_equal_approx(model.earnings(true), 1200.0), "Active rate is £12/min")
-	model.advance(30.0, false)
+	model.advance(3.5, false)
+	check(model.lifetime_customers == 1 and model.cash == 6000, "Arrival alone does not increase the wallet")
+	model.advance(4.0, false)
+	check(model.cash == 6000, "Parking and approaching the petrol till do not earn income")
+	model.advance(0.9, false)
+	check(model.cash == 6300, "A completed petrol sale adds exactly £3")
+	model.advance(21.6, false)
+	check(model.lifetime_customers == 2 and model.cash == 6300, "A driver who leaves without buying pays nothing")
 	active.advance(30.0, true)
-	check(is_equal_approx(active.cash - model.cash, 210.0), "A 30-second hold adds £2.10")
+	check(active.cash - model.cash == 300, "A fresh 30-second hold produces one more completed petrol sale")
 	model.advance(210.0, false)
 	check(model.buy("fuel") and model.levels.fuel == 2, "Four passive minutes fund the pump")
 	model = Economy.new()
@@ -31,7 +38,8 @@ func _run() -> void:
 	check(model.constraint() == "Exit blocked", "Blocked exit is reported")
 
 	model = Economy.new()
-	check(is_equal_approx(model.settle_offline(28800.0), 18720.0), "Overnight settlement is £187.20")
+	check(model.settle_offline(28800.0) == 18600, "Overnight settlement completes 62 whole £3 petrol sales")
+	check(is_equal_approx(model.offline_purchase_progress.motorist.fuel, 0.4), "Offline purchase progress carries to the next absence")
 	check(model.abandoned == 6 and is_equal_approx(model.abandonment_progress, 0.4), "Overnight abandonment is 6.4")
 	model.settle_offline(25200.0)
 	check(model.connected_bays() == 0 and model.earnings(false) == 0, "15-hour closure")
@@ -44,14 +52,14 @@ func _run() -> void:
 	check(fresh.invest("campaign"), "Local campaign starts")
 	var campaign_time := fresh.campaign_remaining
 	var campaign_offline := fresh.offline_report(20.0)
-	check(fresh.campaign_remaining == campaign_time and is_equal_approx(campaign_offline.customers, 0.1), "Offline time never spends a campaign or uses its demand")
+	check(fresh.campaign_remaining == campaign_time and campaign_offline.customers == 0 and campaign_offline.earnings == 0, "Short absences without a completed sale pay nothing and campaigns stay paused")
 	fresh.advance(campaign_time + 1.0, false)
 	check(fresh.campaign_remaining == 0.0 and fresh.demand(false) == 6.0, "Campaign expires at the foreground boundary")
 	check(not fresh.invest("billboard"), "Repeating a unique investment does not debit")
 	var report_model := Economy.new()
 	var receipt := report_model.offline_report(28800.0)
 	check(is_equal_approx(receipt.customers, 96.0) and receipt.abandoned == 6, "Receipt counts productive visits and new abandoned vehicles")
-	check(roundi(receipt.income.fuel) == 18720, "Receipt attributes exact starter earnings to petrol")
+	check(receipt.income.fuel == 18600 and receipt.sales.fuel == 62, "Receipt attributes the count and total to petrol")
 	var automated := Economy.new()
 	automated.cash = 50000.0
 	check(automated.invest("recovery"), "Tow truck is purchasable")
@@ -62,6 +70,26 @@ func _run() -> void:
 	var resumed_recovery := Economy.new()
 	resumed_recovery.restore(automated.snapshot())
 	check(resumed_recovery.recovery_level == 1 and resumed_recovery.lifetime_recovered == automated.lifetime_recovered, "Automation and lifetime metrics persist")
+
+	var basket := Economy.new()
+	basket.levels.coffee = 1
+	basket.purchase_progress = {"motorist": {"coffee": 0.75}}
+	basket.advance(6.5, true)
+	check(basket.visits.size() == 1 and basket.visits[0].basket.size() == 2 and basket.cash == 6300, "One visit can ring up petrol and coffee at separate tills")
+	var resumed_basket := Economy.new()
+	resumed_basket.restore(JSON.parse_string(JSON.stringify(basket.snapshot())))
+	resumed_basket.exit_open = false
+	var pending_receipt := resumed_basket.offline_report(1.0)
+	check(pending_receipt.earnings == 200 and pending_receipt.sales.coffee == 1, "An admitted driver completes their remaining checkout once after reload")
+	check(resumed_basket.offline_report(5.0).earnings == 0 and resumed_basket.cash == 6500, "Already completed checkouts are never credited again")
+	var frame_steps := Economy.new()
+	var long_steps := Economy.new()
+	for index in range(16):
+		var spinning := index % 2 == 0
+		long_steps.advance(3.0, spinning)
+		for frame in range(30):
+			frame_steps.advance(0.1, spinning)
+	check(frame_steps.cash == long_steps.cash and frame_steps.lifetime_customers == long_steps.lifetime_customers, "Sale totals are independent of frame size across sign changes")
 
 	var station = load("res://main.tscn").instantiate()
 	root.add_child(station)
@@ -103,12 +131,12 @@ func _run() -> void:
 	station._save_station()
 	var resumed = load("res://main.tscn").instantiate()
 	root.add_child(resumed)
-	check(not resumed.hold.active and roundi(resumed.receipt_metrics.earnings) == 18720, "Refresh credits the passive eight-hour receipt")
+	check(not resumed.hold.active and roundi(resumed.receipt_metrics.earnings) == 18600, "Refresh credits the whole petrol sales from the eight-hour receipt")
 	var before_reload: float = resumed.settled_at
 	var reloaded = load("res://main.tscn").instantiate()
 	root.add_child(reloaded)
 	var live_trading_tolerance := 1.0 + (Time.get_unix_time_from_system() - before_reload) * 780.0 / 60.0
-	check(absf(reloaded.economy.cash - resumed.economy.cash) <= live_trading_tolerance and roundi(reloaded.receipt_metrics.earnings) == 18720, "Reload preserves the original receipt without crediting it again")
+	check(absf(reloaded.economy.cash - resumed.economy.cash) <= live_trading_tolerance and roundi(reloaded.receipt_metrics.earnings) == 18600, "Reload preserves the original receipt without crediting it again")
 	check(reloaded.blocked_bays.size() == 6, "Six bay assignments persist")
 	var before_tow: float = reloaded.economy.cash
 	reloaded._tow()

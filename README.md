@@ -4,6 +4,8 @@ Open `project.godot` in Godot 4 and run the main scene. Hold Space or press and 
 
 Two adjacent 16 × 16 plots share a road network. Abandoned vehicles occupy one bay each. Use the return receipt or construction toolbar to tow them for free. Progress and settings are saved automatically to Godot's `user://` directory.
 
+Drivers can make several purchases in one visit or leave without buying. The wallet updates when each checkout completes. The per-minute figures are forecasts based on traffic, purchase shares and capacity. Offline receipts add up whole sales at reduced traffic productivity.
+
 ## Run the acceptance checks
 
 Use a fresh data directory so the tests neither read nor replace your game save.

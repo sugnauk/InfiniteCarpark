@@ -9,6 +9,9 @@ const SIGNS := {
 }
 const START_BAYS := 12
 const ADMISSIONS_PER_BAY := 4.0 / 3.0
+const VISIT_PARKED_AT := 4.0
+const VISIT_LEAVES_AT := 6.0
+const VISIT_ENDS_AT := 12.0
 const OFFLINE_PRODUCTIVITY := 0.05
 const ABANDONMENTS_PER_HOUR := 0.8
 const FACILITIES := {
