@@ -61,3 +61,7 @@ Update `application/config/version` in `project.godot` when cutting a release. T
 Hold the roadside spinner, the sign button, or the assigned key to run the four-trick routine. In Build, open the shop to browse, filter or search the full catalogue. Select a build, pick a map tile, and confirm placement. On desktop, B opens the shop, R rotates a footprint, Enter confirms a valid placement and Escape cancels or closes the current overlay. Manage contains the full business ledger.
 
 The [interface playbook](docs/interface-research.md) records the research and implemented improvement list.
+
+## Playability in v0.5.0
+
+Swipe or pinch the station map, or middle-drag and use the wheel on desktop. **Focus station** resets the view. Use **Follow visitor** to track a sign-led arrival. **Compare investments** explains the first shop, pump and parking choices, and the shop can pin a specific build. Settings has independent ambience and effects levels. See the [playability checklist](docs/playability-pass.md) for all twelve improvements.

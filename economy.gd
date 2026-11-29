@@ -136,6 +136,9 @@ func _business_sales(key: String, motorists: float, charging: float, campaign_ac
 		fulfilled += minf(capacity - fulfilled, minf(luxury_premium_capacity, uplift))
 	return requested if requested_only else fulfilled
 
+func fuel_requested(spinning: bool) -> float:
+	return _business_sales("fuel", motorist_arrivals(spinning), charging_arrivals(), true, true)
+
 func facility_capacity(key: String) -> float:
 	var facility: Dictionary = businesses[key]
 	var capacity: float = levels[key] * float(facility.capacity)
@@ -308,9 +311,21 @@ func _project_categories() -> int:
 			count += 1
 	return count
 
-func _trade(seconds: float, spinning: bool, offline: bool) -> void:
+func _trade(seconds: float, spinning: bool, offline: bool, report: Dictionary) -> void:
 	var minutes := seconds / 60.0 * (B.OFFLINE_PRODUCTIVITY if offline else 1.0)
-	var earned := earnings(spinning, not offline) * minutes
+	var earned := 0.0
+	if offline:
+		var statement := forecast(spinning, false)
+		earned = float(statement.earnings) * minutes
+		for kind: String in statement.sales:
+			var total := float(statement.sales[kind].earnings) * minutes
+			if total > 0.0:
+				report.income[kind] = float(report.income.get(kind, 0.0)) + total
+		var enterprise := float(statement.enterprise) * minutes
+		if enterprise > 0.0:
+			report.income["enterprise"] = float(report.income.get("enterprise", 0.0)) + enterprise
+	else:
+		earned = earnings(spinning) * minutes
 	cash += earned
 	lifetime_revenue += earned
 	var arrivals := admissions(spinning, not offline)
@@ -352,7 +367,7 @@ func settle_offline(seconds: float) -> float:
 func offline_report(seconds: float) -> Dictionary:
 	var report := {
 		"seconds": clampf(seconds, 0.0, B.MAX_OFFLINE_SECONDS), "earnings": 0.0, "customers": 0.0,
-		"abandoned": 0, "recovered": 0, "congestion_at": -1.0,
+		"abandoned": 0, "recovered": 0, "congestion_at": -1.0, "income": {},
 	}
 	var before_cash := cash
 	var before_customers := lifetime_customers
@@ -381,7 +396,7 @@ func _run_intervals(seconds: float, spinning: bool, offline: bool, report := {})
 		var elapsed := minf(remaining, minf(until_event, minf(until_abandoned, minf(until_recovery, until_campaign))))
 		if offline and report.congestion_at < 0.0 and motorist_arrivals(false, false) < minf(motorist_demand(false, false), bays * B.ADMISSIONS_PER_BAY) and entrance_open and exit_open and road_connected:
 			report.congestion_at = seconds - remaining
-		_trade(elapsed, spinning, offline)
+		_trade(elapsed, spinning, offline, report)
 		remaining -= elapsed
 		if not offline:
 			campaign_remaining = maxf(0.0, campaign_remaining - elapsed)

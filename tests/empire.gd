@@ -73,12 +73,26 @@ func _run() -> void:
 	station.economy.advance(3600.0, false)
 	check(not station.economy.discoveries.is_empty(), "Vehicle catalogue tracks real economic visits")
 	check(station.economy.daily_customers() > 0.0, "Visits populate the rolling day")
+	for x in range(16, 24):
+		station.layout.roads[Vector2i(x, 5)] = true
+	for y in range(1, 6):
+		station.layout.roads[Vector2i(19, y)] = true
+	station._sync_layout()
+	place(station, "multistorey", Vector2i(20, 6))
+	station._cancel_placement()
+	station._edit(Vector2i(20, 6))
+	var parking_before: int = station.economy.bays
+	for stage in range(3):
+		station._fund_project()
+	check(station.economy.bays == parking_before + 12 and station.economy.completed_projects == 2, "A phased car park opens its first wing without granting completion")
+	station._close_catalogue()
 	station._save_station()
 	var reopened = load("res://main.tscn").instantiate()
 	root.add_child(reopened)
 	check(reopened.layout.plot_count == 3 and reopened.economy.completed_projects == 2, "Expanded land and project stages survive reload")
 	check(reopened.economy.network_sites == 1 and reopened.economy.ownership.coffee == 3, "Portfolio survives reload")
 	check(reopened.economy.freight_contract and not reopened.economy.discoveries.is_empty(), "Contracts and discoveries survive reload")
+	check(reopened.economy.bays == parking_before + 12, "Partial parking capacity persists through save and reload")
 
 	for chunks in [16, 64, 256]:
 		var site := Layout.new()

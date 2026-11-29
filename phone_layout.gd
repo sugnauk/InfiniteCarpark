@@ -20,6 +20,13 @@ const CONTROLS := {
 	"vehicles": Rect2(257, 914, 214, 62),
 	"phone_prev": Rect2(24, 89, 96, 61),
 	"phone_plot": Rect2(128, 89, 97, 61),
+	"focus_map": Rect2(342, 255, 140, 48),
+	"follow_car": Rect2(284, 552, 185, 47),
+	"bottleneck": Rect2(18, 253, 315, 48),
+	"receipt_detail": Rect2(330, 623, 137, 44),
+	"view_sighting": Rect2(324, 482, 156, 45),
+	"skip_guide": Rect2(348, 625, 121, 39),
+	"undo": Rect2(350, 574, 128, 60),
 	"settings": Rect2(346, 68, 136, 58),
 	"field": Rect2(259, 831, 217, 65),
 	"road": Rect2(24, 753, 217, 65),
@@ -35,8 +42,10 @@ const CONTROLS := {
 	"toggle": Rect2(242, 81, 192, 61),
 	"motion": Rect2(242, 151, 192, 61),
 	"binding": Rect2(242, 221, 192, 61),
-	"close": Rect2(311, 304, 123, 61),
-	"fullscreen": Rect2(30, 304, 228, 61),
+	"close": Rect2(311, 389, 123, 61),
+	"fullscreen": Rect2(30, 389, 228, 61),
+	"ambient": Rect2(30, 309, 202, 62),
+	"effects": Rect2(246, 309, 186, 62),
 }
 static func portrait_size(window_size: Vector2i) -> Vector2i:
 	if window_size.x <= 0 or window_size.y <= 0:

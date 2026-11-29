@@ -1,6 +1,8 @@
 extends Node2D
 
 const D = preload("res://development.gd")
+const StationAudio = preload("res://station_audio.gd")
+const StationCamera = preload("res://station_camera.gd")
 const BuildShop = preload("res://build_shop.gd")
 const Spinner = preload("res://spinner_performance.gd")
 const Phone = preload("res://phone_layout.gd")
@@ -110,6 +112,18 @@ var catalogue_confirm := ""
 var catalogue_entries: Array[Dictionary] = []
 var project_index := -1
 var next_special_vehicle := ""
+var audio := StationAudio.new()
+var camera := StationCamera.new()
+var focus_car := -1
+var next_visit_id := 0
+var follow_enabled := false
+var spotlight := ""
+var towed_sprites: Array[Vector2] = []
+var tow_started := -5.0
+var pinned_build := ""
+var guide_step := 0
+var guide_hidden := false
+var last_edit := {}
 var discovery_message := ""
 var discovery_until := 0.0
 var layout_stamp := 0
@@ -131,6 +145,8 @@ func _ready() -> void:
 	last_save = last_ticks
 	has_focus = DisplayServer.window_is_focused() or DisplayServer.get_name() == "headless"
 	_make_ui()
+	add_child(audio)
+	_update_sound()
 	get_viewport().size_changed.connect(_resize_ui, CONNECT_DEFERRED)
 	_resize_ui()
 	for i in range(4):
@@ -162,7 +178,10 @@ func _process(delta: float) -> void:
 	var target := 1.0 if hold.active else 0.0
 	lift = target if reduced_motion else move_toward(lift, target, delta * (8.0 if hold.active else 5.0))
 	if foreground and hold.active and not reduced_motion:
+		var prior_routine := routine_time
 		routine_time += delta * (1.0 + 0.09 * B.SIGN_ORDER.find(economy.sign_message))
+		if fposmod(prior_routine, Spinner.CYCLE) < 6.76 and fposmod(routine_time, Spinner.CYCLE) >= 6.76:
+			audio.play_cue("catch")
 	elif lift <= 0.0:
 		routine_time = 0.0
 	if foreground:
@@ -172,7 +191,10 @@ func _process(delta: float) -> void:
 			road_phase = fmod(road_phase, 2.25)
 			cars.append({"t": 0.0, "visit": false, "color": PALETTE.pick_random()})
 		for i in range(cars.size() - 1, -1, -1):
+			var prior := float(cars[i].t)
 			cars[i].t += delta
+			if cars[i].get("id", -1) == focus_car and focus_car >= 0:
+				_visit_cues(cars[i], prior)
 			if cars[i].t > (12.0 if cars[i].visit else 8.7):
 				cars.remove_at(i)
 		if last_ticks - last_save >= 2_000_000:
@@ -185,6 +207,7 @@ func _advance() -> void:
 	if foreground and last_ticks > 0:
 		var elapsed := (now - last_ticks) / 1_000_000.0
 		var previous := economy.discoveries.size()
+		_expire_unsafe_undo()
 		economy.advance(elapsed, hold.active)
 		if economy.discoveries.size() > previous:
 			next_special_vehicle = str(economy.discoveries.keys().back())
@@ -196,7 +219,7 @@ func _advance() -> void:
 			var visitor := _sample_visitor()
 			var bay := _visit_destination(visitor)
 			var tint := Color("#82c7b0") if visitor == "ev" else next_car_color
-			cars.append({"t": 0.0, "visit": true, "color": tint, "bay": bay, "stops": _visitor_stops(bay, visitor), "vehicle": next_special_vehicle if not next_special_vehicle.is_empty() else ("hgv" if visitor == "commercial" else "")})
+			_spawn_visit(bay, visitor, tint)
 			next_special_vehicle = ""
 			next_car_color = PALETTE.pick_random()
 	last_ticks = now
@@ -206,6 +229,7 @@ func _cancel_hold() -> void:
 	hold.cancel()
 	touch_buttons.clear()
 	shop.cancel_touch()
+	camera.cancel_gesture()
 
 func _browser_event(args: Array) -> void:
 	match str(args[0]):
@@ -213,9 +237,12 @@ func _browser_event(args: Array) -> void:
 		"visible": _set_visible(true)
 		"blur":
 			has_focus = false
+			_update_sound()
 			_cancel_hold()
 			_save_station()
-		"focus": has_focus = true
+		"focus":
+			has_focus = true
+			_update_sound()
 		"cancel": _cancel_hold()
 		"shop_escape":
 			if shop.visible:
@@ -229,10 +256,12 @@ func _notification(what: int) -> void:
 	match what:
 		NOTIFICATION_APPLICATION_FOCUS_OUT:
 			has_focus = false
+			_update_sound()
 			_cancel_hold()
 			_save_station()
 		NOTIFICATION_APPLICATION_FOCUS_IN:
 			has_focus = true
+			_update_sound()
 		NOTIFICATION_APPLICATION_PAUSED:
 			_set_visible(false)
 		NOTIFICATION_APPLICATION_RESUMED:
@@ -246,6 +275,7 @@ func _set_visible(visible: bool) -> void:
 		return
 	_cancel_hold()
 	foreground = visible
+	_update_sound()
 	var now := Time.get_unix_time_from_system()
 	if visible:
 		_settle(now - offline_since)
@@ -255,6 +285,7 @@ func _set_visible(visible: bool) -> void:
 	_save_station()
 
 func _settle(seconds: float) -> void:
+	last_edit.clear()
 	var summary := economy.offline_report(seconds)
 	_assign_abandoned_bays()
 	if seconds >= 60.0:
@@ -312,6 +343,11 @@ func _load_station() -> void:
 	settled_at = float(data.get("at", Time.get_unix_time_from_system()))
 	receipt = str(data.get("receipt", ""))
 	receipt_metrics = data.get("receipt_metrics", {})
+	pinned_build = str(data.get("pinned_build", ""))
+	guide_step = clampi(int(data.get("guide_step", 3 if economy.lifetime_customers > 10.0 else 0)), 0, 3)
+	guide_hidden = bool(data.get("guide_hidden", false))
+	audio.ambience = clampf(float(data.get("ambience", 0.5)), 0.0, 1.0)
+	audio.effects = clampf(float(data.get("effects", 0.5)), 0.0, 1.0)
 	shop.category = clampi(int(data.get("shop_category", 0)), 0, BuildShop.GROUPS.size() - 1)
 	shop.affordable_only = bool(data.get("shop_affordable", false))
 	hold.toggle = bool(data.get("toggle", false))
@@ -329,6 +365,8 @@ func _save_station() -> void:
 		"at": "%.6f" % settled_at, "layout": layout.snapshot(), "schema": 3, "receipt": receipt, "receipt_metrics": receipt_metrics, "blocked_bays": blocked_bays,
 		"toggle": hold.toggle, "reduced_motion": reduced_motion, "key": input_binding,
 		"shop_category": shop.category, "shop_affordable": shop.affordable_only,
+		"pinned_build": pinned_build, "guide_step": guide_step, "guide_hidden": guide_hidden,
+		"ambience": audio.ambience, "effects": audio.effects,
 	})
 	var file := FileAccess.open(SAVE + ".tmp", FileAccess.WRITE)
 	if file == null:
@@ -384,6 +422,9 @@ func _input(event: InputEvent) -> void:
 			_spin_input("key", event.is_pressed())
 			get_viewport().set_input_as_handled()
 		return
+	if _camera_input(event):
+		get_viewport().set_input_as_handled()
+		return
 	if event is InputEventScreenTouch:
 		_pointer(to_local(event.position), "touch%d" % event.index, event.pressed, event.canceled)
 	elif event is InputEventMouseButton:
@@ -428,8 +469,8 @@ func _pointer(point: Vector2, source: String, pressed: bool, cancelled: bool) ->
 		return
 	if managing:
 		return
-	var scene_point := _phone_world().affine_inverse() * point if portrait else point
-	if CHARACTER_AREA.has_point(scene_point) or (Phone.SPIN if portrait else SPIN_AREA).has_point(point):
+	var scene_point := _station_world().affine_inverse() * point
+	if (_camera_area().has_point(point) and not _over_button(point) and CHARACTER_AREA.has_point(scene_point)) or (Phone.SPIN if portrait else SPIN_AREA).has_point(point):
 		focused = true
 		_spin_input(source, true)
 		get_viewport().set_input_as_handled()
@@ -467,6 +508,7 @@ func _settings() -> void:
 	_refresh_ui()
 
 func _sync_layout() -> void:
+	last_edit.clear()
 	layout_stamp += 1
 	layout.invalidate()
 	_index_visible_world()
@@ -540,10 +582,13 @@ func _sprite(kind: String) -> Texture2D:
 	return visible_art[kind]
 
 func _map_sprite(lot: Dictionary) -> Texture2D:
-	return _sprite(lot.type) if D.phase_ready(lot) else _sprite("phase_%d" % int(lot.get("phase", 0)))
+	return _sprite(lot.type) if D.opening_share(lot) > 0.0 else _sprite("phase_%d" % int(lot.get("phase", 0)))
 
 func _parking_count(kind: String) -> int:
 	return 4 if kind in Layout.PARKING_TYPES else int(D.CATALOGUE.get(kind, {}).get("bays", 0))
+
+func _lot_parking(lot: Dictionary) -> int:
+	return floori(_parking_count(lot.type) * D.opening_share(lot))
 
 func _lot_title(kind: String) -> String:
 	if kind == "fuel":
@@ -583,9 +628,10 @@ func _apply_layout(model: Economy, site: Layout) -> void:
 	var local_partners := {}
 	for lot in site.lots:
 		var kind: String = lot.type
-		if not D.phase_ready(lot):
+		var share := D.opening_share(lot)
+		if share <= 0.0:
 			continue
-		if D.is_project(kind):
+		if D.is_project(kind) and D.phase_ready(lot):
 			model.completed_projects += 1
 			model.completed_landmark_types[kind] = true
 		if kind != "fuel" and model.businesses.has(kind):
@@ -597,29 +643,30 @@ func _apply_layout(model: Economy, site: Layout) -> void:
 		if not local_partners.has(chunk):
 			local_partners[chunk] = []
 		local_partners[chunk].append(lot)
-		model.connected_types[kind] = int(model.connected_types.get(kind, 0)) + 1
+		if D.phase_ready(lot):
+			model.connected_types[kind] = int(model.connected_types.get(kind, 0)) + 1
 		var asset := _business_info(kind)
 		var role := str(asset.get("role", {"fuel": "automotive", "coffee": "convenience", "luxury": "luxury", "ev": "sustainability", "premium": "luxury", "fast_food": "food", "groceries": "convenience"}.get(kind, "")))
-		if D.DISTRICT_LABELS.has(role):
+		if D.phase_ready(lot) and D.DISTRICT_LABELS.has(role):
 			var points := (3 if D.is_project(kind) else 1) + int(lot.get("tier", 1)) - 1
 			model.reputation[role] = int(model.reputation.get(role, 0)) + points
 			if not model.district_scores.has(chunk):
 				model.district_scores[chunk] = {}
 			var scores: Dictionary = model.district_scores[chunk]
 			scores[role] = int(scores.get(role, 0)) + points
-		model.destination_pull += float(asset.get("pull", 0.0))
+		model.destination_pull += float(asset.get("pull", 0.0)) * share
 		var new_road := float(asset.get("road", 0.0))
 		model.general_road_capacity += new_road
 		model.motorway_pull += new_road * 0.65
 		if kind == "interchange":
 			model.road_connected = true
-		model.bays += _parking_count(kind)
+		model.bays += _lot_parking(lot)
 		if kind == "automated_bays":
 			model.automated_bays += _parking_count(kind)
 		if model.businesses.has(kind):
 			var capacity := float(asset.upgrade_capacity) if kind == "fuel" and model.levels.fuel > 1 else float(asset.capacity)
 			var tier := clampi(int(lot.get("tier", 1)), 1, D.UPGRADES.size())
-			model.connected_capacity[kind] += capacity * float(D.UPGRADES[tier - 1])
+			model.connected_capacity[kind] += capacity * float(D.UPGRADES[tier - 1]) * share
 			if kind == "ev":
 				model.charging_bays += B.EV_BAYS_PER_HUB
 	_refresh_special_parking(model, designated_bays if site == layout else _designated_bays(site, reached))
@@ -664,8 +711,8 @@ func _lot_synergy(lot: Dictionary, partner: String) -> bool:
 func _bay_ids(reached: Dictionary, site: Layout) -> Array[String]:
 	var ids: Array[String] = []
 	for lot in site.lots:
-		if D.phase_ready(lot) and site.connected(lot, reached):
-			for index in range(_parking_count(lot.type)):
+		if site.connected(lot, reached):
+			for index in range(_lot_parking(lot)):
 				ids.append(_bay_id(lot.tile, index))
 	return ids
 
@@ -716,6 +763,7 @@ func _edit(tile: Vector2i) -> void:
 			_advance()
 			layout.roads.erase(tile)
 			_sync_layout()
+			last_edit = {"kind": "remove", "tile": tile, "price": 0, "expires": clock + 20.0}
 			_save_station()
 			notice = "Road removed"
 		return
@@ -730,6 +778,8 @@ func _edit(tile: Vector2i) -> void:
 	if economy.cash < cost:
 		notice = "Keep trading to afford this build"
 		return
+	var kind := placement
+	var old_bays := economy.connected_bays()
 	economy.cash -= cost
 	if placement == "road":
 		layout.roads[tile] = true
@@ -737,6 +787,13 @@ func _edit(tile: Vector2i) -> void:
 		layout.lots.append({"type": placement, "tile": tile, "rotation": facing, "phase": 0})
 		placement = ""
 	_sync_layout()
+	var fulfilled_pin := pinned_build if kind == pinned_build else ""
+	last_edit = {"kind": kind, "tile": tile, "price": cost, "expires": clock + 20.0, "old_bays": old_bays, "fulfilled_pin": fulfilled_pin}
+	if not fulfilled_pin.is_empty():
+		pinned_build = ""
+	if kind != "road" and guide_step < 3:
+		guide_step = 3
+	audio.play_cue("build")
 	_save_station()
 	notice = "Construction complete · %s/min" % _money(economy.earnings(false))
 
@@ -827,7 +884,13 @@ func _dismiss_receipt() -> void:
 
 func _tow() -> void:
 	_advance()
+	_capture_towed_bays()
 	if economy.tow():
+		last_edit.clear()
+		spotlight = ""
+		tow_started = clock
+		arrival_phase = maxf(arrival_phase, 0.92)
+		audio.play_cue("tow")
 		blocked_bays.clear()
 		economy.disconnected_abandoned = 0
 		notice = "All abandoned vehicles cleared"
@@ -980,9 +1043,11 @@ func _make_ui() -> void:
 		_save_station(), overlay)
 	_button("binding", "", Rect2(270, 196, 199, 42), func():
 		rebinding = true, overlay)
-	_button("fullscreen", "Full screen", Rect2(30, 273, 205, 44), _toggle_fullscreen, overlay)
-	_button("close", "Done", Rect2(345, 273, 124, 44), _settings, overlay)
-	version_label = _modal_label("v%s" % ProjectSettings.get_setting("application/config/version"), Vector2(31, 320))
+	_button("ambient", "", Rect2(30, 241, 210, 50), _cycle_audio.bind("ambience"), overlay)
+	_button("effects", "", Rect2(255, 241, 214, 50), _cycle_audio.bind("effects"), overlay)
+	_button("fullscreen", "Full screen", Rect2(30, 307, 205, 44), _toggle_fullscreen, overlay)
+	_button("close", "Done", Rect2(345, 307, 124, 44), _settings, overlay)
+	version_label = _modal_label("v%s" % ProjectSettings.get_setting("application/config/version"), Vector2(31, 358))
 	version_label.add_theme_font_size_override("font_size", 14)
 	_button("phone_home", "Station", Rect2(379, 18, 115, 44), _set_page.bind(false, false))
 	_button("phone_manage", "Manage", Rect2(332, Phone.NAV_Y, 144, 62), _set_page.bind(true, false))
@@ -1015,6 +1080,13 @@ func _make_ui() -> void:
 	_button("phone_confirm", "Confirm", Rect2(862, 603, 168, 45), _confirm_tile)
 	_button("goal_shop", "See upgrades", Rect2(803, 614, 232, 39), _shop_from_station)
 	_button("all_trading", "All businesses", Rect2(73, 493, 171, 40), _open_catalogue.bind("ledger"))
+	_button("focus_map", "Focus station", Rect2(905, 87, 151, 39), _focus_station)
+	_button("follow_car", "Follow visitor", Rect2(43, 416, 159, 39), _toggle_follow)
+	_button("bottleneck", "", Rect2(341, 543, 300, 32), _show_bottleneck)
+	_button("receipt_detail", "Details", Rect2(567, 615, 104, 39), _open_catalogue.bind("receipt"))
+	_button("view_sighting", "View sighting", Rect2(873, 414, 160, 39), _view_sighting)
+	_button("skip_guide", "Hide tips", Rect2(660, 610, 115, 36), _hide_guide)
+	_button("undo", "Undo", Rect2(978, 523, 65, 49), _undo_build)
 	var investment_rect := Rect2(608, 213, 405, 45)
 	for kind: String in INVESTMENTS:
 		_button("invest_" + kind, "", investment_rect, _select_investment.bind(kind))
@@ -1023,6 +1095,7 @@ func _make_ui() -> void:
 	add_child(shop)
 	shop.dismissed.connect(_close_shop)
 	shop.chosen.connect(_choose_shop_item)
+	shop.goal_pinned.connect(_pin_build)
 	for key: String in controls:
 		var button: Button = controls[key]
 		desktop_controls[key] = Rect2(button.position, button.size)
@@ -1050,8 +1123,21 @@ func _refresh_ui() -> void:
 	controls.phone_manage.visible = portrait and not shop.visible
 	controls.fullscreen.text = "Exit full screen" if get_window().mode == Window.MODE_FULLSCREEN else "Full screen"
 	overlay.visible = settings_open
-	for key in ["toggle", "motion", "binding", "fullscreen", "close"]:
+	for key in ["toggle", "motion", "binding", "fullscreen", "close", "ambient", "effects"]:
 		controls[key].visible = settings_open
+	controls.ambient.text = "Road ambience  %d%%" % roundi(audio.ambience * 100.0)
+	controls.effects.text = "Effects  %d%%" % roundi(audio.effects * 100.0)
+	var station_visible := available and not building and not managing
+	controls.focus_map.visible = station_visible
+	controls.follow_car.visible = station_visible and focus_car >= 0
+	controls.follow_car.text = "Stop following" if follow_enabled else "Follow visitor"
+	var cause := _bottleneck() if station_visible else ""
+	controls.bottleneck.visible = not cause.is_empty()
+	controls.bottleneck.text = _bottleneck_label(cause)
+	controls.receipt_detail.visible = station_visible and not receipt.is_empty()
+	controls.view_sighting.visible = station_visible and clock < discovery_until
+	controls.skip_guide.visible = station_visible and receipt.is_empty() and not guide_hidden and guide_step < 3
+	controls.undo.visible = available and building and not last_edit.is_empty()
 	for key in ["catalogue", "phone_plot", "phone_prev", "field", "road", "remove", "rotate", "cancel", "move"]:
 		controls[key].visible = building and available
 	controls.catalogue.tooltip_text = "Open the build shop (B)"
@@ -1066,7 +1152,7 @@ func _refresh_ui() -> void:
 	controls.phone_confirm.text = "Buy land" if not phone_purchase.is_empty() else ("Place" if placement not in ["", "remove", "move"] else "Confirm")
 	var goal := _station_goal() if available and not building and not managing else {}
 	controls.goal_shop.visible = not goal.is_empty() and receipt.is_empty() and economy.abandoned == 0
-	controls.goal_shop.text = str(goal.get("action", "Browse builds"))
+	controls.goal_shop.text = "Compare investments" if pinned_build.is_empty() and not guide_hidden and guide_step < 3 else str(goal.get("action", "Browse builds"))
 	controls.all_trading.visible = managing and available and (not portrait or showing_ledger)
 	controls.phone_ledger.visible = portrait and managing and available
 	controls.phone_ledger.text = "Operations" if showing_ledger else "Trading"
@@ -1123,9 +1209,9 @@ func _resize_ui() -> void:
 		button.size = rect.size
 	if portrait and building:
 		controls.settings.position = Vector2(346, 89)
-	overlay.position = Vector2(16, 320) if portrait else Vector2(300, 158)
-	overlay.size = Vector2(468, 418) if portrait else Vector2(500, 347)
-	version_label.position.y = 378 if portrait else 320
+	overlay.position = Vector2(16, 270) if portrait else Vector2(300, 135)
+	overlay.size = Vector2(468, 500) if portrait else Vector2(500, 389)
+	version_label.position.y = 463 if portrait else 358
 	_resize_catalogue()
 	shop.arrange(portrait)
 	queue_redraw()
@@ -1226,7 +1312,10 @@ func _draw() -> void:
 	if portrait:
 		_draw_phone()
 		return
+	if not building and not managing:
+		world_transform = _station_world()
 	_draw_world()
+	world_transform = Transform2D.IDENTITY
 	if not building and not managing:
 		_draw_twilight(Rect2(0, 0, 1100, 680))
 	draw_rect(Rect2(0, 0, 1100, 75), FOREST)
@@ -1281,6 +1370,8 @@ func _draw_world() -> void:
 		draw_texture(_sprite("crew"), Vector2(350, 221))
 	if economy.recovery_level > 0:
 		draw_texture(_sprite("recovery_%d" % economy.recovery_level), Vector2(665, 391))
+	_draw_recovery_anim()
+	_draw_station_spotlight()
 	draw_set_transform_matrix(Transform2D.IDENTITY)
 
 func _draw_twilight(rect: Rect2) -> void:
@@ -1337,13 +1428,15 @@ func _draw_roadside_hud() -> void:
 	draw_line(Vector2(325, 488), Vector2(325, 568), PAPER_DARK, 2)
 	_text("Sign bonus", 346, 505, 15, MUTED_INK)
 	_text("+%s/min" % _money(extra), 346, 536, 24, GREEN_TEXT)
-	_hud_text(condition if not condition.is_empty() else "%d usable bays" % economy.connected_bays(), 346, 562, 15, 302, MUTED_INK)
+	if not controls.bottleneck.visible:
+		_hud_text(condition if not condition.is_empty() else "%d usable bays" % economy.connected_bays(), 346, 562, 15, 302, MUTED_INK)
 	_hud_panel(Rect2(671, 469, 386, 117), FOREST, Color("#9d855e"))
 	_hud_panel(SPIN_AREA, Color("#f8dc95") if hold.active else Color("#e6b773"), Color("#e0e6a8") if focused else Color("#aa744b"))
 	draw_texture_rect(UI_ICONS.spin, Rect2(698, 508, 35, 35), false)
 	var title := _spin_label(false)
 	_heading(title, 744, 534, 23, BROWN)
-	_draw_discovery(Rect2(43, 423, 325, 35))
+	_draw_discovery(Rect2(565, 414, 296, 39))
+	_draw_visit_panel(Rect2(43, 416, 503, 39), false)
 	var key := OS.get_keycode_string(input_binding)
 	var key_width := clampf(BODY_FONT.get_string_size(key, HORIZONTAL_ALIGNMENT_LEFT, -1, 14).x + 20, 58, 104)
 	var key_rect := Rect2(1042 - key_width, 510, key_width, 32)
@@ -1355,7 +1448,7 @@ func _draw_roadside_hud() -> void:
 		var lines := receipt.split(" · ")
 		_heading(lines[0] if not receipt.is_empty() else "Parking needs attention", 60, 627, 19, BROWN)
 		var absence := _absence_summary()
-		_hud_text(absence if not absence.is_empty() else (" · ".join(lines.slice(1)) if lines.size() > 1 else "%d abandoned vehicles" % economy.abandoned), 61, 649, 14, 600, MUTED_INK)
+		_hud_text(absence if not absence.is_empty() else (" · ".join(lines.slice(1)) if lines.size() > 1 else "%d abandoned vehicles" % economy.abandoned), 61, 649, 14, 494, MUTED_INK)
 	else:
 		_draw_station_goal(Rect2(43, 598, 1014, 67), false)
 
@@ -1371,10 +1464,10 @@ func _draw_character() -> void:
 func _car_position(t: float, visit: bool, bay: Vector2) -> Vector2:
 	if not visit:
 		return Vector2(1044 - t * 116.0, 147)
-	if t < 0.6:
-		return Vector2(346 + 92 * t, 183)
+	if t < 0.72:
+		return Vector2(344, 183).lerp(Vector2(401, 183), ease(t / 0.72, 0.55))
 	if t < 1.85:
-		return Vector2(401, 183).lerp(Vector2(436, 245), (t - 0.6) / 1.25)
+		return Vector2(401, 183).lerp(Vector2(436, 245), smoothstep(0.72, 1.85, t))
 	if t < 4.0:
 		return Vector2(436, 245).lerp(bay, (t - 1.85) / 2.15)
 	if t < 6.0:
@@ -1394,6 +1487,8 @@ func _draw_car(car: Dictionary) -> void:
 	if position.x < 55 or position.x > 1045:
 		return
 	_car_body(position, heading.angle(), car.color, t if visit else -1.0, str(car.get("vehicle", "")))
+	if focus_car >= 0 and car.get("id", -1) == focus_car:
+		draw_arc(position, 22.0, 0.0, TAU, 26, Color("#fae5a7"), 2.0, true)
 
 func _car_body(position: Vector2, angle: float, tint: Color, turn_time: float, vehicle := "") -> void:
 	_world_sprite_transform(position, angle)
@@ -1406,7 +1501,9 @@ func _car_body(position: Vector2, angle: float, tint: Color, turn_time: float, v
 		var body := _sprite("vehicle_" + vehicle)
 		draw_texture(body, -body.get_size() / 2.0)
 	if turn_time >= 0 and turn_time < 1.85:
-		draw_rect(Rect2(-17, -7, 3, 5), Color("#ef6151"))
+		if turn_time >= 0.32 and turn_time <= 1.2:
+			draw_rect(Rect2(-18, -7, 4, 5), Color("#ff715d"))
+			draw_rect(Rect2(-18, 3, 4, 5), Color("#ff715d"))
 		if fmod(turn_time, 0.38) < 0.24:
 			draw_rect(Rect2(13, 4, 6, 5), AMBER)
 	_world_sprite_transform(Vector2.ZERO)
@@ -1456,12 +1553,16 @@ func _draw_grid() -> void:
 		var direction: Vector2i = Layout.DIRECTIONS[facing]
 		draw_circle(rect.get_center() + Vector2(direction) * rect.size / 2.0, 4.0, AMBER)
 	if legal and placement != "move":
+		if kind not in ["road", "remove", "garden_decor"]:
+			_draw_frontage(tile, kind, Transform2D(0.0, GRID - Vector2(_desktop_plot_origin(), 0) * TILE).scaled_local(Vector2.ONE * TILE), layout.zone())
 		_draw_quote(tile, kind)
 
 func _draw_quote(tile: Vector2i, kind: String) -> void:
 	var quote := _placement_quote(tile, kind)
 	_hud_panel(Rect2(53, 233, 350, 85), PAPER, PAPER_DARK)
-	_heading("Build preview", 69, 260, 18, BROWN)
+	var size := layout.footprint(kind, tile, facing).size
+	var summary := "Remove road" if kind == "remove" else "%s · %s · %d×%d" % [_shop_title(kind) if kind != "road" else "Road", _money(_cost(kind), false), size.x, size.y]
+	_hud_text(summary, 69, 260, 17, 319, BROWN)
 	_hud_text(quote[0], 69, 284, 14, 319, GREEN_TEXT)
 	_hud_text(quote[1], 69, 306, 14, 317, MUTED_INK)
 
@@ -1511,7 +1612,7 @@ func _draw_station_lots() -> void:
 		var connected := layout.connected(lot, reached)
 		var tint := Color.WHITE if connected else Color("#888275")
 		var sprite := _map_sprite(lot)
-		if not D.phase_ready(lot):
+		if D.opening_share(lot) <= 0.0:
 			draw_texture_rect(sprite, area.grow(2), false)
 			continue
 		if lot.type in Layout.PARKING_TYPES:
@@ -1523,8 +1624,8 @@ func _draw_station_lots() -> void:
 					draw_texture(ABANDONED_CAR, point, tint)
 			_world_sprite_transform(Vector2.ZERO)
 			continue
-		if _parking_count(lot.type) > 0:
-			var count := _parking_count(lot.type)
+		if _lot_parking(lot) > 0:
+			var count := _lot_parking(lot)
 			var columns := ceili(sqrt(float(count)))
 			var rows := ceili(float(count) / columns)
 			var cell := area.size / Vector2(columns, rows)
@@ -1543,6 +1644,9 @@ func _draw_station_lots() -> void:
 				var point := Vector2(area.get_center().x + (i - (count - 1) / 2.0) * 15 - 7, area.end.y - 15)
 				draw_texture(pump, point.floor(), tint)
 		draw_texture(sprite, position, tint)
+		if not D.phase_ready(lot):
+			draw_texture_rect(_sprite("phase_%d" % int(lot.phase)), Rect2(area.position + area.size * 0.56, area.size * 0.44), false)
+		_draw_lot_activity(lot, area, connected)
 		if int(lot.get("tier", 1)) > 1:
 			for wing in range(int(lot.tier) - 1):
 				draw_texture(_sprite("tier_wing"), position + Vector2(size.x - 10 - wing * 9, size.y - 18))
@@ -1579,10 +1683,10 @@ func _visit_destination(visitor: String) -> Vector2:
 	for lot in _visible_lots(floori(_desktop_plot_origin() / 16.0), 2):
 		if (visitor == "commercial") != (lot.type in ["hgv_bays", "coach"]):
 			continue
-		if _parking_count(lot.type) == 0 or not D.phase_ready(lot) or not layout.connected(lot, reached):
+		if _lot_parking(lot) == 0 or not layout.connected(lot, reached):
 			continue
 		var area := _tile_rect(layout.footprint(lot.type, lot.tile, lot.rotation))
-		for index in range(_parking_count(lot.type)):
+		for index in range(_lot_parking(lot)):
 			if _bay_id(lot.tile, index) not in blocked_bays:
 				var offset := Vector2((index % 2) * TILE - 6.0, floori(index / 2.0) * TILE - 6.0)
 				free.append(area.get_center() + offset.rotated(lot.rotation * PI / 2.0))
@@ -1598,7 +1702,7 @@ func _visitor_stops(bay: Vector2, visitor: String) -> Array[Vector2]:
 	var preferred: Array[Vector2] = []
 	var favourites: Array = {"ev": ["coffee"], "commuter": ["fuel", "coffee"], "family": ["groceries", "fast_food"], "commercial": ["fuel", "fleet", "warehouse"], "tourist": ["hotel", "cinema", "mall", "convention"], "luxury": ["luxury", "outlet", "grand_hotel"]}[visitor]
 	for lot in _visible_lots(floori(_desktop_plot_origin() / 16.0), 2):
-		if _parking_count(lot.type) > 0 or not D.phase_ready(lot) or not layout.connected(lot, reached):
+		if _parking_count(lot.type) > 0 or D.opening_share(lot) <= 0.0 or not layout.connected(lot, reached):
 			continue
 		var area := _tile_rect(layout.footprint(lot.type, lot.tile, lot.rotation))
 		var destination := Vector2(area.get_center().x, area.end.y + 2)
@@ -1628,6 +1732,11 @@ func _draw_visitor(car: Dictionary) -> void:
 	draw_rect(Rect2(point + Vector2(-2, -2), Vector2(4, 6)), car.color)
 	draw_rect(Rect2(point + Vector2(-1, -5), Vector2(3, 3)), Color("#e5b88b"))
 	draw_rect(Rect2(point + Vector2(-1, 4), Vector2(2, 2)), INK)
+	if car.vehicle == "coach":
+		for passenger in range(1, 5):
+			var companion := point + Vector2(4 * passenger, 5 + (passenger % 2) * 4)
+			draw_rect(Rect2(companion - Vector2(1, 1), Vector2(3, 5)), PALETTE[passenger - 1])
+			draw_rect(Rect2(companion - Vector2(1, 3), Vector2(2, 2)), Color("#e7b791"))
 
 func _phone_world() -> Transform2D:
 	var scale_factor := Phone.MAP.size.y / 360.0
@@ -1636,7 +1745,7 @@ func _phone_world() -> Transform2D:
 func _draw_phone() -> void:
 	var full := Rect2(Vector2.ZERO, Vector2(Phone.SIZE))
 	if not building and not managing:
-		world_transform = _phone_world()
+		world_transform = _station_world()
 		_draw_world()
 		world_transform = Transform2D.IDENTITY
 		_draw_twilight(full)
@@ -1674,7 +1783,8 @@ func _draw_phone_station() -> void:
 	var status := "%.1f arrivals/min  ·  %d usable bays" % [economy.admissions(hold.active), economy.connected_bays()]
 	var traffic_note := economy.event_label() if economy.event_active() and condition.is_empty() else status if condition.is_empty() else condition
 	_hud_text(traffic_note, 38, 230, 15, 422, MUTED_INK)
-	_draw_discovery(Rect2(18, 253, 320, 38))
+	_draw_discovery(Rect2(18, 482, 299, 45))
+	_draw_visit_panel(Rect2(18, 544, 464, 63), true)
 	if not receipt.is_empty() or economy.abandoned > 0:
 		_hud_panel(Rect2(18, 616, 464, 186), PAPER, PAPER_DARK)
 		var lines := receipt.split(" · ")
@@ -1747,7 +1857,8 @@ func _draw_phone_preview(zone: Rect2i, cell: float) -> void:
 			description = "Confirm building" if move_index < 0 else "Confirm new location"
 		else:
 			legal = layout.can_place(kind, selected_tile, facing) and economy.cash >= _cost(kind)
-			description = "%s · %s" % [_phone_tool_name(kind), _money(_cost(kind), false)] if legal else "Needs owned, empty ground and enough cash"
+			var size := layout.footprint(kind, selected_tile, facing).size
+			description = "%s · %s · %d×%d" % [_phone_tool_name(kind), _money(_cost(kind), false), size.x, size.y] if legal else "Needs owned, empty ground and enough cash"
 		if rect.has_area():
 			if (LOT_SPRITES.has(kind) or D.CATALOGUE.has(kind)) and placement != "move":
 				draw_texture_rect(_sprite(kind), box.grow(-2), false, Color(1, 1, 1, 0.65))
@@ -1756,6 +1867,9 @@ func _draw_phone_preview(zone: Rect2i, cell: float) -> void:
 				var direction: Vector2i = Layout.DIRECTIONS[facing]
 				draw_circle(box.get_center() + Vector2(direction) * (box.size / 2.0 - Vector2(5, 5)), 4, AMBER)
 		if legal and placement != "move":
+			if kind not in ["road", "remove", "garden_decor"]:
+				var origin := Phone.GRID.position - Vector2(zone.position) * cell
+				_draw_frontage(selected_tile, kind, Transform2D(0.0, origin).scaled_local(Vector2.ONE * cell), zone)
 			var quote := _placement_quote(selected_tile, kind)
 			detail = quote[0] if quote[1].is_empty() else "%s · %s" % [quote[0].get_slice(" · ", 0), quote[1]]
 	_hud_text(description, 34, 602, 17, 430, BROWN)
@@ -1876,11 +1990,26 @@ func _catalogue_update() -> void:
 	catalogue_entries.clear()
 	catalogue_note.text = ""
 	match catalogue_mode:
+		"choices":
+			catalogue_heading.text = "Pick your first investment"
+			catalogue_note.text = "Review the trade-off, then look in the shop. You can pin any build from its details."
+			for option: Dictionary in _opening_options():
+				catalogue_entries.append(option)
+		"receipt":
+			catalogue_heading.text = "Return receipt"
+			catalogue_note.text = "%s earned · %s. Tow %d cars to free %d connected bays." % [_money(float(receipt_metrics.get("earnings", 0))), _absence_summary(), economy.abandoned, economy.bays]
+			var totals: Dictionary = receipt_metrics.get("income", {})
+			var sorted := totals.keys()
+			sorted.sort_custom(func(a: String, b: String) -> bool: return float(totals[a]) > float(totals[b]))
+			for kind: String in sorted:
+				catalogue_entries.append({"key": kind, "text": "%s · %s" % ["Contracts and rents" if kind == "enterprise" else _lot_title(kind), _money(float(totals[kind]))], "art": "warehouse" if kind == "enterprise" else kind})
 		"project":
 			var lot := layout.lots[project_index]
 			var phase := int(lot.get("phase", 0))
 			catalogue_heading.text = _lot_title(lot.type)
-			catalogue_note.text = "Stage %d of %d. Each instalment changes the site. Trading begins at the grand opening." % [phase + 1, D.PROJECT_PHASES.size()]
+			var opening := D.opening_share(lot)
+			var stage_note := "First wing open at 35% capacity." if opening > 0.0 else "The first wing can open after Structure." if D.opening_share({"type": lot.type, "phase": 3}) > 0.0 else "Operations begin at the grand opening."
+			catalogue_note.text = "Stage %d of %d. %s" % [phase + 1, D.PROJECT_PHASES.size(), stage_note]
 			catalogue_entries.append({"key": "phase", "text": "%s · %s" % [D.PROJECT_PHASES[phase], _money(D.phase_price(lot.type, phase + 1), false)], "art": "phase_%d" % phase})
 		"inspector":
 			var lot := layout.lots[project_index]
@@ -1965,6 +2094,13 @@ func _pick_catalogue(row: int) -> void:
 	var item := catalogue_entries[index]
 	var key := str(item.key)
 	match catalogue_mode:
+		"choices":
+			_close_catalogue()
+			_set_page(false, true)
+			_open_shop()
+			shop.select_kind(key)
+		"receipt":
+			catalogue_note.text = "Business income for this absence. Congestion %s." % ("began after " + _duration(receipt_metrics.congestion_at) if receipt_metrics.get("congestion_at", -1) >= 0 else "did not limit arrivals")
 		"project":
 			_fund_project()
 		"inspector":
@@ -2014,6 +2150,7 @@ func _fund_project() -> void:
 	economy.cash -= cost
 	lot.phase = phase + 1
 	_sync_layout()
+	audio.play_cue("build")
 	_save_station()
 	if D.phase_ready(lot):
 		notice = "%s is open" % _lot_title(lot.type)
@@ -2059,6 +2196,7 @@ func _spin_label(touch: bool) -> String:
 func _open_shop() -> void:
 	_cancel_hold()
 	shop.arrange(portrait)
+	shop.pinned_kind = pinned_build
 	shop.present(_shop_inventory(), economy.cash)
 	_refresh_ui()
 
@@ -2072,8 +2210,12 @@ func _choose_shop_item(kind: String) -> void:
 	_close_shop()
 	if kind == "fuel":
 		_commit_purchase(kind)
+		if pinned_build == kind and economy.levels.fuel > 1:
+			_pin_build("")
 	else:
 		_select_build(kind)
+		if guide_step < 2:
+			guide_step = 2
 		notice = "%s selected · choose an open site" % _shop_title(kind)
 	_refresh_ui()
 
@@ -2138,6 +2280,8 @@ func _shop_benefit(kind: String, data: Dictionary) -> String:
 	return ""
 
 func _station_goal() -> Dictionary:
+	if not pinned_build.is_empty() and _cost(pinned_build) > 0:
+		return _goal("Pinned investment", _shop_title(pinned_build), _cost(pinned_build), _shop_group(pinned_build, _business_info(pinned_build)))
 	var shops := ["convenience", "coffee", "groceries", "fast_food", "bakery", "supermarket", "luxury", "clothes", "electronics", "dining"]
 	var has_shop := false
 	for kind: String in shops:
@@ -2159,6 +2303,9 @@ func _station_goal() -> Dictionary:
 func _goal(title: String, label: String, price: int, group: String) -> Dictionary:
 	var remaining := float(price) - economy.cash
 	var line := "%s · %s to go" % [label, _money(remaining)] if remaining > 0.0 else "%s · %s ready to spend" % [label, _money(price, false)]
+	var rate := economy.earnings(hold.active)
+	if remaining > 0.0 and rate > 0.0:
+		line += " · ≈ %dm" % maxi(1, ceili(remaining / rate))
 	return {"title": title, "line": line, "price": price, "group": group, "action": "Review next plot" if group.is_empty() else "Browse " + group.to_lower()}
 
 func _draw_station_goal(rect: Rect2, compact: bool) -> void:
@@ -2170,7 +2317,12 @@ func _draw_station_goal(rect: Rect2, compact: bool) -> void:
 	if goal.is_empty():
 		_hud_text(notice, base.x + 18, base.y + 37, 15, rect.size.x - 36, CREAM)
 		return
-	_heading(goal.title, base.x + 18, base.y + (42 if compact else 28), 21, CREAM)
+	var hint: String = goal.title
+	if not guide_hidden and pinned_build.is_empty():
+		match guide_step:
+			0: hint = "Hold the sign to flag down a car"
+			1: hint = "Choose a first investment"
+	_heading(hint, base.x + 18, base.y + (42 if compact else 28), 17 if guide_step == 0 and not guide_hidden else 21, CREAM)
 	_hud_text(goal.line, base.x + 18, base.y + (76 if compact else 51), 15, rect.size.x - 36, MINT)
 	var track := Rect2(base + (Vector2(19, 88) if compact else Vector2(440, 32)), Vector2(425 if compact else 295, 5))
 	draw_rect(track, Color("#587266"))
@@ -2181,11 +2333,14 @@ func _draw_discovery(rect: Rect2) -> void:
 	if clock >= discovery_until:
 		return
 	_hud_panel(rect, FOREST, PAPER_DARK)
-	_hud_text(discovery_message, rect.position.x + 13, rect.position.y + 24, 15, rect.size.x - 20, CREAM)
+	_hud_text(discovery_message, rect.position.x + 13, rect.position.y + 25, 15, rect.size.x - 20, CREAM)
 
 func _shop_from_station() -> void:
 	var goal := _station_goal()
 	if goal.is_empty():
+		return
+	if pinned_build.is_empty() and not guide_hidden and guide_step < 3:
+		_open_catalogue("choices")
 		return
 	_set_page(false, true)
 	var group := str(goal.group)
@@ -2196,3 +2351,325 @@ func _shop_from_station() -> void:
 	shop.affordable_only = false
 	shop.search.clear()
 	_open_shop()
+	if not pinned_build.is_empty():
+		shop.select_kind(pinned_build)
+
+func _update_sound() -> void:
+	audio.audible = foreground and has_focus
+	if audio.is_inside_tree():
+		audio.refresh()
+
+func _cycle_audio(channel: String) -> void:
+	var level := audio.ambience if channel == "ambience" else audio.effects
+	level = fposmod(level + 0.25, 1.25)
+	if channel == "ambience":
+		audio.ambience = level
+	else:
+		audio.effects = level
+	audio.refresh()
+	if channel == "effects":
+		audio.play_cue("till")
+	_save_station()
+
+func _spawn_visit(bay: Vector2, visitor: String, tint: Color) -> void:
+	next_visit_id += 1
+	var vehicle := next_special_vehicle
+	if vehicle.is_empty() and visitor == "commercial":
+		vehicle = "hgv"
+	var earnings := economy.forecast(hold.active)
+	var visit_value := (float(earnings.earnings) - float(earnings.enterprise)) / maxf(1.0, float(earnings.arrivals))
+	var car := {
+		"id": next_visit_id, "t": 0.0, "visit": true, "color": tint, "bay": bay,
+		"stops": _visitor_stops(bay, visitor), "vehicle": vehicle, "estimate": visit_value,
+		"responded": hold.active,
+	}
+	cars.append(car)
+	# Track the first sign-led visit, then keep the same car until it leaves.
+	if (hold.active and guide_step == 0) or (focus_car < 0 and (hold.active or not next_special_vehicle.is_empty())):
+		focus_car = next_visit_id
+	if hold.active and guide_step == 0:
+		guide_step = 1
+	if not next_special_vehicle.is_empty():
+		audio.play_cue("coach" if next_special_vehicle == "coach" else "classic" if next_special_vehicle in ["classic", "supercar"] else "indicator")
+
+func _visit_cues(car: Dictionary, previous: float) -> void:
+	var now := float(car.t)
+	if previous < 0.38 and now >= 0.38:
+		audio.play_cue("indicator")
+	if previous < 4.0 and now >= 4.0:
+		audio.play_cue("pump")
+	if previous < 6.0 and now >= 6.0:
+		audio.play_cue("till")
+	if now >= 11.9:
+		focus_car = -1
+		follow_enabled = false
+	elif follow_enabled and not building and not managing and not settings_open and not shop.visible and catalogue_mode.is_empty():
+		var root_point := _car_position(now, true, car.bay)
+		var projected := _station_world() * root_point
+		camera.pan((_camera_center() - projected) * clampf((now - previous) * 2.5, 0.0, 1.0))
+
+func _tracked_visit() -> Dictionary:
+	for car in cars:
+		if car.get("id", -1) == focus_car and focus_car >= 0:
+			return car
+	return {}
+
+func _visit_status(car: Dictionary) -> String:
+	var time := float(car.t)
+	if time < 1.9:
+		return "Responded to your sign · turning in" if car.responded else "Visitor turning in"
+	if time < 4.0:
+		return "Looking for a bay"
+	if time < 6.0:
+		return "Parked · visiting the shops"
+	return "Average visit: %s · heading out" % _money(car.estimate)
+
+func _toggle_follow() -> void:
+	follow_enabled = not follow_enabled
+
+func _focus_station() -> void:
+	follow_enabled = false
+	camera.focus()
+
+func _camera_center() -> Vector2:
+	return Vector2(250, 407) if portrait else Vector2(550, 270)
+
+func _station_world() -> Transform2D:
+	return camera.transform(_phone_world() if portrait else Transform2D.IDENTITY, _camera_center())
+
+func _camera_area() -> Rect2:
+	return Rect2(0, 243, 500, 372) if portrait else Rect2(0, 80, 1100, 388)
+
+func _over_button(point: Vector2) -> bool:
+	for button: Button in controls.values():
+		if button.is_visible_in_tree() and button.get_global_rect().has_point(to_global(point)):
+			return true
+	return false
+
+func _camera_input(event: InputEvent) -> bool:
+	if building or managing or settings_open or not foreground or not has_focus or not catalogue_mode.is_empty():
+		return false
+	if event is InputEventScreenDrag and camera.touches.has(event.index):
+		follow_enabled = false
+		camera.drag_touch(event.index, to_local(event.position), _camera_center())
+		return true
+	if event is InputEventScreenTouch:
+		if event.canceled:
+			camera.cancel_gesture()
+			return false
+		if not event.pressed:
+			return camera.touches.erase(event.index)
+		var point := to_local(event.position)
+		if not _camera_area().has_point(point) or _over_button(point):
+			return false
+		if camera.touches.is_empty() and CHARACTER_AREA.has_point(_station_world().affine_inverse() * point):
+			return false
+		if camera.touches.size() < 2:
+			camera.touches[event.index] = point
+		return true
+	if event is InputEventMouseButton:
+		var point := to_local(event.position)
+		if event.button_index == MOUSE_BUTTON_MIDDLE and not event.pressed and camera.mouse_drag:
+			camera.mouse_drag = false
+			return true
+		if not event.pressed or not _camera_area().has_point(point) or _over_button(point):
+			return false
+		match event.button_index:
+			MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN:
+				follow_enabled = false
+				camera.zoom(1.12 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0 / 1.12, point, _camera_center())
+				return true
+			MOUSE_BUTTON_MIDDLE:
+				follow_enabled = false
+				camera.mouse_drag = true
+				return true
+	if event is InputEventMouseMotion and camera.mouse_drag:
+		camera.pan(event.relative / scale)
+		return true
+	return false
+
+func _bottleneck() -> String:
+	var capacity := economy.facility_capacity("fuel")
+	if not economy.entrance_open or not economy.exit_open or not economy.road_connected:
+		return "access"
+	var pressure := economy.constraint()
+	if "Parking" in pressure or economy.connected_bays() <= 2:
+		return "parking"
+	if capacity > 0.0 and economy.fuel_requested(true) >= capacity:
+		return "fuel"
+	return ""
+
+func _show_bottleneck() -> void:
+	var kind := _bottleneck()
+	if spotlight != kind:
+		spotlight = kind
+		_focus_station()
+		return
+	match kind:
+		"fuel":
+			_set_page(false, true)
+			_open_shop()
+			shop.select_kind("fuel")
+		"parking":
+			if economy.abandoned > 0:
+				_tow()
+			else:
+				_set_page(false, true)
+				_open_shop()
+				shop.select_kind("parking")
+		"access":
+			_set_page(true, false)
+
+func _draw_station_spotlight() -> void:
+	if spotlight.is_empty() or building or managing:
+		return
+	var tint := Color(1.0, 0.77, 0.44, 0.75)
+	match spotlight:
+		"access":
+			draw_circle(Vector2(437, 238) if not economy.entrance_open else Vector2(634, 237), 16.0, tint, false, 3.0)
+		"fuel":
+			for lot in _visible_lots(0, 2):
+				if lot.type == "fuel":
+					draw_rect(_tile_rect(layout.footprint(lot.type, lot.tile, lot.rotation)).grow(5.0), tint, false, 3.0)
+		"parking":
+			for lot in _visible_lots(0, 2):
+				if _lot_parking(lot) > 0 and (economy.abandoned == 0 or _has_blocked_bay(lot)):
+					draw_rect(_tile_rect(layout.footprint(lot.type, lot.tile, lot.rotation)).grow(2.0), tint, false, 2.0)
+
+func _has_blocked_bay(lot: Dictionary) -> bool:
+	for index in range(_lot_parking(lot)):
+		if _bay_id(lot.tile, index) in blocked_bays:
+			return true
+	return false
+
+func _draw_lot_activity(lot: Dictionary, area: Rect2, connected: bool) -> void:
+	if not connected:
+		return
+	var tier := int(lot.get("tier", 1))
+	if lot.type == "coffee" and tier > 1:
+		for table in range(tier):
+			var point := area.end - Vector2(8 + 11 * table, -7)
+			draw_circle(point, 4.0, Color("#c59661"))
+			draw_rect(Rect2(point - Vector2(6, 2), Vector2(2, 4)), BROWN)
+			draw_rect(Rect2(point + Vector2(4, -2), Vector2(2, 4)), BROWN)
+	if lot.type == "fuel" and economy.admissions(hold.active) > 0.0 and economy.fuel_requested(hold.active) >= economy.facility_capacity("fuel"):
+		for index in range(3):
+			var p := area.position + Vector2(-3.0 + 12.0 * index, 0.0)
+			draw_rect(Rect2(p, Vector2(10, 6)), PALETTE[index])
+			draw_rect(Rect2(p + Vector2(3, 1), Vector2(3, 4)), Color("#476061"))
+
+func _capture_towed_bays() -> void:
+	towed_sprites.clear()
+	for lot in _visible_lots(0, 2):
+		var count := _lot_parking(lot)
+		if count <= 0:
+			continue
+		var area := _tile_rect(layout.footprint(lot.type, lot.tile, lot.rotation))
+		var cols := ceili(sqrt(float(count)))
+		var rows := ceili(float(count) / cols)
+		for index in range(count):
+			if _bay_id(lot.tile, index) in blocked_bays and towed_sprites.size() < 12:
+				towed_sprites.append(area.position + (Vector2(index % cols, floori(float(index) / cols)) + Vector2(0.5, 0.5)) * area.size / Vector2(cols, rows))
+
+func _draw_recovery_anim() -> void:
+	if reduced_motion or clock - tow_started >= 2.2:
+		return
+	for index in range(towed_sprites.size()):
+		var time := clampf((clock - tow_started - index * 0.055) / 1.65, 0.0, 1.0)
+		if time >= 1.0:
+			continue
+		var from := towed_sprites[index]
+		var point := from.lerp(Vector2(653, 239), ease(time, 1.4))
+		draw_texture_rect(ABANDONED_CAR, Rect2(point - Vector2(5, 7), Vector2(10, 14)), false, Color(1, 1, 1, 1.0 - time * 0.72))
+
+func _expire_unsafe_undo() -> void:
+	if last_edit.is_empty():
+		return
+	if clock > float(last_edit.expires):
+		last_edit.clear()
+		return
+	var kind := str(last_edit.kind)
+	if kind in ["road", "remove"]:
+		return
+	if (economy.businesses.has(kind) and economy.forecast(hold.active).sales.get(kind, {}).get("sold", 0.0) > 0.0
+		or (_parking_count(kind) > 0 and economy.admissions(hold.active) > int(last_edit.old_bays) * B.ADMISSIONS_PER_BAY)
+		or kind == "gantry"):
+		last_edit.clear()
+
+func _undo_build() -> void:
+	_advance()
+	if last_edit.is_empty():
+		return
+	var edit := last_edit.duplicate()
+	var tile: Vector2i = edit.tile
+	if edit.kind == "road":
+		layout.roads.erase(tile)
+	elif edit.kind == "remove":
+		layout.roads[tile] = true
+	else:
+		var index := layout.lot_index(tile)
+		if index < 0 or _has_blocked_bay(layout.lots[index]):
+			last_edit.clear()
+			return
+		layout.lots.remove_at(index)
+	economy.cash += int(edit.price)
+	if pinned_build.is_empty():
+		pinned_build = str(edit.get("fulfilled_pin", ""))
+	_sync_layout()
+	notice = "Last construction undone"
+	_save_station()
+
+func _draw_visit_panel(rect: Rect2, compact: bool) -> void:
+	var visit := _tracked_visit()
+	if visit.is_empty():
+		return
+	_hud_panel(rect, FOREST, PAPER_DARK)
+	var shift := 12.0 if compact else 169.0
+	_hud_text(_visit_status(visit), rect.position.x + shift, rect.position.y + (36 if compact else 24), 13, rect.size.x - shift - (205 if compact else 5), CREAM)
+
+func _hide_guide() -> void:
+	guide_hidden = true
+	_save_station()
+
+func _pin_build(kind: String) -> void:
+	pinned_build = kind
+	_save_station()
+
+func _opening_options() -> Array[Dictionary]:
+	var parking_note := "Parking · %s · more time offline" % _money(_cost("parking"), false)
+	if economy.connected_bays() <= floori(economy.demand(true) / B.ADMISSIONS_PER_BAY):
+		parking_note = "Parking · %s · helps access" % _money(_cost("parking"), false)
+	return [
+		{"key": "convenience", "text": "First shop · %s · earns per visitor" % _money(_cost("convenience"), false), "art": "convenience"},
+		{"key": "fuel", "text": "Pumps · %s · %s" % [_money(_cost("fuel"), false), "serves waiting drivers" if economy.fuel_requested(false) > economy.facility_capacity("fuel") else "for higher demand"], "art": "fuel"},
+		{"key": "parking", "text": parking_note, "art": "parking"},
+	]
+
+func _bottleneck_label(cause: String) -> String:
+	match cause:
+		"fuel": return "See pump upgrade" if spotlight == cause else "Pump capacity · locate"
+		"parking":
+			if spotlight == cause:
+				return "Tow blocked cars" if economy.abandoned > 0 else "See parking options"
+			return "Parking pressure · locate"
+		"access": return "Manage access" if spotlight == cause else "Road access · locate"
+	return ""
+
+func _view_sighting() -> void:
+	_open_catalogue("vehicles")
+	var latest := str(economy.discoveries.keys().back()) if not economy.discoveries.is_empty() else ""
+	var index := D.VEHICLES.keys().find(latest)
+	if index >= 0:
+		catalogue_page = floori(index / 5.0)
+		_show_catalogue_page()
+		_pick_catalogue(index % 5)
+
+
+func _draw_frontage(tile: Vector2i, kind: String, to_map: Transform2D, visible_zone: Rect2i) -> void:
+	var width := to_map.x.length()
+	for cell in layout.frontage_tiles({"type": kind, "tile": tile, "rotation": facing}):
+		if not visible_zone.has_point(cell):
+			continue
+		var point := to_map * (Vector2(cell) + Vector2(0.5, 0.5))
+		var tint := MINT if layout.connections().has(cell) else AMBER
+		draw_rect(Rect2(point - Vector2.ONE * width * 0.15, Vector2.ONE * width * 0.30), tint)

@@ -2,6 +2,7 @@ extends Control
 
 signal dismissed
 signal chosen(kind: String)
+signal goal_pinned(kind: String)
 
 const TITLE_FONT = preload("res://art/ui/DejaVuSerifCondensed-Bold.ttf")
 const BODY_FONT = preload("res://art/ui/DejaVuSans.ttf")
@@ -48,6 +49,8 @@ var item_stats := Label.new()
 var item_rules := Label.new()
 var price := Label.new()
 var action := Button.new()
+var pin := Button.new()
+var pinned_kind := ""
 
 func _ready() -> void:
 	z_index = 8
@@ -103,6 +106,12 @@ func _ready() -> void:
 	item_rules.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_label(price, detail, 19, GOLD)
 	_button(action, detail, "", true)
+	_button(pin, detail, "Pin goal", false)
+	pin.pressed.connect(func():
+		if not selected.is_empty():
+			pinned_kind = "" if pinned_kind == selected.key else str(selected.key)
+			goal_pinned.emit(pinned_kind)
+			_refresh_detail())
 	action.pressed.connect(func():
 		if not selected.is_empty() and not action.disabled:
 			chosen.emit(selected.key))
@@ -181,7 +190,9 @@ func arrange(is_portrait: bool) -> void:
 	item_stats.size = Vector2(414, 49) if portrait else Vector2(326, 68)
 	item_rules.position = Vector2(19, 179) if portrait else Vector2(23, 305)
 	item_rules.size = Vector2(414, 44) if portrait else Vector2(326, 45)
-	price.position = Vector2(19, 249) if portrait else Vector2(23, 369)
+	price.position = Vector2(19, 228) if portrait else Vector2(23, 356)
+	pin.position = Vector2(17, 253) if portrait else Vector2(21, 386)
+	pin.size = Vector2(168, 37) if portrait else Vector2(154, 38)
 	action.position = Vector2(235, 232) if portrait else Vector2(192, 356)
 	action.size = Vector2(198, 58) if portrait else Vector2(157, 62)
 	_reset_touch()
@@ -303,6 +314,8 @@ func _refresh_detail() -> void:
 	item_rules.text = selected.rules if has_item else ""
 	price.visible = has_item
 	action.visible = has_item
+	pin.visible = has_item and not selected.get("installed", false)
+	pin.text = "Unpin goal" if has_item and selected.key == pinned_kind else "Pin goal"
 
 func _refresh_amounts() -> void:
 	wallet_label.text = "Cash  " + _money(wallet, true)
@@ -356,7 +369,7 @@ func handle_touch(event: InputEvent) -> bool:
 	return true
 
 func _at(point: Vector2) -> Control:
-	for button: Control in [search, close, filter, action] + tabs:
+	for button: Control in [search, close, filter, action, pin] + tabs:
 		if button.is_visible_in_tree() and button.get_global_rect().has_point(point):
 			return button
 	if scroller.get_global_rect().has_point(point):
@@ -373,3 +386,15 @@ func _reset_touch() -> void:
 	touch_target = null
 	touch_scroll = false
 	dragged = false
+
+
+func select_kind(kind: String) -> void:
+	for entry in entries:
+		if entry.key == kind:
+			category = maxi(0, GROUPS.find(entry.group))
+			affordable_only = false
+			filter.set_pressed_no_signal(false)
+			search.clear()
+			selected = entry
+			_rebuild()
+			return

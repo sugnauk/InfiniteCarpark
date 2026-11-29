@@ -83,3 +83,14 @@ static func phase_ready(lot: Dictionary) -> bool:
 static func phase_price(kind: String, phase: int) -> int:
 	var total := int(CATALOGUE[kind].cost)
 	return floori(total * float(phase + 1) / 6.0) - floori(total * float(phase) / 6.0)
+
+
+# Visitor-facing landmarks and car parks can open a usable wing during fit-out.
+# Headquarters, freight and motorway connections remain gated on completion.
+static func opening_share(lot: Dictionary) -> float:
+	if phase_ready(lot):
+		return 1.0
+	var role := str(CATALOGUE[lot.type].role)
+	if int(lot.get("phase", 0)) >= 3 and role in ["parking", "retail", "hospitality", "entertainment"]:
+		return 0.35
+	return 0.0
