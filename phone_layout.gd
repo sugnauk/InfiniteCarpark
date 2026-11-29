@@ -11,24 +11,20 @@ const CONTROLS := {
 	"invest_billboard": Rect2(29, 649, 442, 62),
 	"invest_campaign": Rect2(29, 719, 442, 62),
 	"invest_recovery": Rect2(29, 789, 442, 62),
-	"catalogue": Rect2(330, 653, 146, 62),
+	"catalogue": Rect2(24, 659, 452, 73),
+	"phone_confirm": Rect2(267, 928, 209, 61),
+	"goal_shop": Rect2(39, 718, 423, 56),
+	"all_trading": Rect2(39, 849, 423, 60),
+	"phone_home": Rect2(24, NAV_Y, 144, 62),
 	"portfolio": Rect2(29, 914, 218, 62),
 	"vehicles": Rect2(257, 914, 214, 62),
 	"phone_prev": Rect2(24, 89, 96, 61),
 	"phone_plot": Rect2(128, 89, 97, 61),
 	"settings": Rect2(346, 68, 136, 58),
-	"fuel": Rect2(24, 723, 217, 62),
-	"coffee": Rect2(259, 723, 217, 62),
-	"groceries": Rect2(24, 791, 217, 62),
-	"fast_food": Rect2(259, 791, 217, 62),
-	"luxury": Rect2(24, 859, 217, 62),
-	"ev": Rect2(259, 859, 217, 62),
-	"premium": Rect2(259, 859, 217, 62),
-	"bay": Rect2(24, 723, 217, 62),
-	"field": Rect2(259, 723, 217, 62),
-	"road": Rect2(24, 791, 217, 62),
-	"remove": Rect2(259, 791, 217, 62),
-	"move": Rect2(24, 859, 217, 62),
+	"field": Rect2(259, 831, 217, 65),
+	"road": Rect2(24, 753, 217, 65),
+	"remove": Rect2(259, 753, 217, 65),
+	"move": Rect2(24, 831, 217, 65),
 	"rotate": Rect2(24, 928, 110, 61),
 	"cancel": Rect2(145, 928, 111, 61),
 	"exit": Rect2(29, 345, 212, 63),
@@ -42,9 +38,6 @@ const CONTROLS := {
 	"close": Rect2(311, 304, 123, 61),
 	"fullscreen": Rect2(30, 304, 228, 61),
 }
-const SHOPS := ["fuel", "coffee", "groceries", "fast_food", "luxury", "ev"]
-const SITE_TOOLS := ["bay", "field", "road", "remove", "move", "premium"]
-
 static func portrait_size(window_size: Vector2i) -> Vector2i:
 	if window_size.x <= 0 or window_size.y <= 0:
 		return Vector2i(1100, 680)

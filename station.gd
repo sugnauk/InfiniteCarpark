@@ -1,6 +1,8 @@
 extends Node2D
 
 const D = preload("res://development.gd")
+const BuildShop = preload("res://build_shop.gd")
+const Spinner = preload("res://spinner_performance.gd")
 const Phone = preload("res://phone_layout.gd")
 const Economy = preload("res://economy.gd")
 const Layout = preload("res://layout.gd")
@@ -40,7 +42,7 @@ const MUTED_INK := Color("#66523d")
 const GREEN_TEXT := Color("#34563e")
 const SAVE := "user://station.json"
 const SPIN_AREA := Rect2(681, 489, 375, 74)
-const CHARACTER_AREA := Rect2(170, 320, 145, 118)
+const CHARACTER_AREA := Spinner.HITBOX
 const GRID := Vector2(430, 226)
 const TILE := 13.0
 const SITE := Rect2(GRID, Vector2(32, 16) * TILE)
@@ -78,6 +80,7 @@ var road_phase := 0.0
 var next_car_color: Color = PALETTE[2]
 var clock := 0.0
 var lift := 0.0
+var routine_time := 0.0
 var cars: Array[Dictionary] = []
 var next_bay := 0
 var notice := ""
@@ -89,7 +92,6 @@ var overlay := Panel.new()
 var version_label: Label
 var portrait := false
 var managing := false
-var site_tools := false
 var phone_plot := 0
 var phone_zoom := false
 var zoom_origin := Vector2i.ZERO
@@ -108,9 +110,12 @@ var catalogue_confirm := ""
 var catalogue_entries: Array[Dictionary] = []
 var project_index := -1
 var next_special_vehicle := ""
+var discovery_message := ""
+var discovery_until := 0.0
 var layout_stamp := 0
 var quote_stamp := []
 var cached_quote: Array[String] = []
+var shop := BuildShop.new()
 var catalogue_panel := Panel.new()
 var catalogue_heading := Label.new()
 var catalogue_note := Label.new()
@@ -144,6 +149,9 @@ func _ready() -> void:
 				window.addEventListener('focus', () => signal('focus'));
 				window.addEventListener('pointercancel', () => signal('cancel'), true);
 				window.addEventListener('touchcancel', () => signal('cancel'), true);
+				window.addEventListener('keydown', event => {
+					if (event.key === 'Escape') window.motorwayLifecycle('shop_escape', event);
+				}, true);
 				if (document.hidden) signal('hidden');
 			})();
 		""")
@@ -152,7 +160,11 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	_advance()
 	var target := 1.0 if hold.active else 0.0
-	lift = target if reduced_motion else move_toward(lift, target, delta * (11.0 if hold.active else 6.0))
+	lift = target if reduced_motion else move_toward(lift, target, delta * (8.0 if hold.active else 5.0))
+	if foreground and hold.active and not reduced_motion:
+		routine_time += delta * (1.0 + 0.09 * B.SIGN_ORDER.find(economy.sign_message))
+	elif lift <= 0.0:
+		routine_time = 0.0
 	if foreground:
 		clock += delta
 		road_phase += delta
@@ -176,7 +188,8 @@ func _advance() -> void:
 		economy.advance(elapsed, hold.active)
 		if economy.discoveries.size() > previous:
 			next_special_vehicle = str(economy.discoveries.keys().back())
-			notice = "Spotted: " + str(D.VEHICLES[next_special_vehicle].label)
+			discovery_message = "Spotted: " + str(D.VEHICLES[next_special_vehicle].label)
+			discovery_until = clock + 5.0
 		arrival_phase += economy.admissions(hold.active) * elapsed / 60.0
 		while arrival_phase >= 1.0:
 			arrival_phase -= 1.0
@@ -192,6 +205,7 @@ func _cancel_hold() -> void:
 	_advance()
 	hold.cancel()
 	touch_buttons.clear()
+	shop.cancel_touch()
 
 func _browser_event(args: Array) -> void:
 	match str(args[0]):
@@ -203,6 +217,11 @@ func _browser_event(args: Array) -> void:
 			_save_station()
 		"focus": has_focus = true
 		"cancel": _cancel_hold()
+		"shop_escape":
+			if shop.visible:
+				args[1].preventDefault()
+				args[1].stopPropagation()
+				_close_shop()
 
 func _notification(what: int) -> void:
 	if not is_node_ready():
@@ -293,6 +312,8 @@ func _load_station() -> void:
 	settled_at = float(data.get("at", Time.get_unix_time_from_system()))
 	receipt = str(data.get("receipt", ""))
 	receipt_metrics = data.get("receipt_metrics", {})
+	shop.category = clampi(int(data.get("shop_category", 0)), 0, BuildShop.GROUPS.size() - 1)
+	shop.affordable_only = bool(data.get("shop_affordable", false))
 	hold.toggle = bool(data.get("toggle", false))
 	reduced_motion = bool(data.get("reduced_motion", false))
 	_bind(int(data.get("key", KEY_SPACE)))
@@ -305,8 +326,9 @@ func _save_station() -> void:
 	var timestamp := Time.get_unix_time_from_system() if foreground else offline_since
 	settled_at = maxf(timestamp, settled_at)
 	data.merge({
-		"at": settled_at, "layout": layout.snapshot(), "schema": 3, "receipt": receipt, "receipt_metrics": receipt_metrics, "blocked_bays": blocked_bays,
+		"at": "%.6f" % settled_at, "layout": layout.snapshot(), "schema": 3, "receipt": receipt, "receipt_metrics": receipt_metrics, "blocked_bays": blocked_bays,
 		"toggle": hold.toggle, "reduced_motion": reduced_motion, "key": input_binding,
+		"shop_category": shop.category, "shop_affordable": shop.affordable_only,
 	})
 	var file := FileAccess.open(SAVE + ".tmp", FileAccess.WRITE)
 	if file == null:
@@ -329,16 +351,35 @@ func _bind(key: int) -> void:
 	InputMap.action_add_event("spin_sign", binding)
 
 func _input(event: InputEvent) -> void:
+	if shop.visible:
+		if event is InputEventKey and event.pressed and (event.keycode == KEY_ESCAPE or event.physical_keycode == KEY_ESCAPE):
+			_close_shop()
+			get_viewport().set_input_as_handled()
+		elif shop.handle_touch(event):
+			get_viewport().set_input_as_handled()
+		return
 	if event is InputEventKey:
 		if rebinding and event.pressed and not event.echo and event.physical_keycode != KEY_NONE:
 			_bind(event.physical_keycode)
 			rebinding = false
 			_save_station()
 			get_viewport().set_input_as_handled()
-		elif building and event.pressed and not event.echo and event.physical_keycode == KEY_R:
+		elif building and not settings_open and catalogue_mode.is_empty() and event.pressed and not event.echo and event.physical_keycode == KEY_B:
+			_open_shop()
+			get_viewport().set_input_as_handled()
+		elif building and not settings_open and catalogue_mode.is_empty() and event.pressed and not event.echo and event.physical_keycode == KEY_R:
 			_rotate()
-		elif building and event.pressed and not event.echo and event.physical_keycode == KEY_ESCAPE:
-			_cancel_placement()
+		elif event.pressed and not event.echo and event.physical_keycode == KEY_ESCAPE:
+			if not catalogue_mode.is_empty():
+				_close_catalogue()
+			elif settings_open:
+				_settings()
+			elif building:
+				_cancel_placement()
+			get_viewport().set_input_as_handled()
+		elif building and not settings_open and catalogue_mode.is_empty() and event.pressed and not event.echo and event.physical_keycode == KEY_ENTER and _can_confirm():
+			_confirm_tile()
+			get_viewport().set_input_as_handled()
 		elif event.is_action("spin_sign") and not event.is_echo():
 			_spin_input("key", event.is_pressed())
 			get_viewport().set_input_as_handled()
@@ -382,22 +423,19 @@ func _pointer(point: Vector2, source: String, pressed: bool, cancelled: bool) ->
 			_phone_map_input(point)
 			return
 		if SITE.has_point(point):
-			_edit(Vector2i((point - GRID) / TILE) + Vector2i(_desktop_plot_origin(), 0))
+			_pick_map_tile(Vector2i((point - GRID) / TILE) + Vector2i(_desktop_plot_origin(), 0))
 			get_viewport().set_input_as_handled()
 		return
 	if managing:
 		return
 	var scene_point := _phone_world().affine_inverse() * point if portrait else point
-	if CHARACTER_AREA.has_point(scene_point):
-		focused = true
-		get_viewport().set_input_as_handled()
-	elif (Phone.SPIN if portrait else SPIN_AREA).has_point(point):
+	if CHARACTER_AREA.has_point(scene_point) or (Phone.SPIN if portrait else SPIN_AREA).has_point(point):
 		focused = true
 		_spin_input(source, true)
 		get_viewport().set_input_as_handled()
 
 func _spin_input(source: String, pressed: bool) -> void:
-	if pressed and (building or managing or settings_open or not catalogue_mode.is_empty() or not foreground or not has_focus):
+	if pressed and (building or managing or shop.visible or settings_open or not catalogue_mode.is_empty() or not foreground or not has_focus):
 		return
 	_advance()
 	if pressed:
@@ -411,6 +449,7 @@ func _change_mode() -> void:
 
 func _set_page(manage: bool, build: bool) -> void:
 	_cancel_hold()
+	shop.hide()
 	if not build:
 		phone_plot = 0
 		phone_zoom = false
@@ -801,9 +840,6 @@ func _toggle_fullscreen() -> void:
 	var full := get_window().mode == Window.MODE_FULLSCREEN
 	get_window().mode = Window.MODE_WINDOWED if full else Window.MODE_FULLSCREEN
 
-func _toggle_manage() -> void:
-	_set_page(not managing, false)
-
 func _toggle_ledger() -> void:
 	showing_ledger = not showing_ledger
 	pending_investment = ""
@@ -901,23 +937,15 @@ func _button(key: String, title: String, rect: Rect2, handler: Callable, parent:
 	controls[key] = button
 
 func _make_ui() -> void:
-	_button("desk_manage", "Manage", Rect2(446, 22, 122, 44), _toggle_manage)
-	_button("build", "Construction", Rect2(776, 22, 155, 44), _change_mode)
+	_button("desk_manage", "Manage", Rect2(617, 18, 112, 44), _set_page.bind(true, false))
+	_button("build", "Build", Rect2(503, 18, 105, 44), _set_page.bind(false, true))
 	_button("settings", "Settings", Rect2(941, 22, 115, 44), _settings)
-	_button("fuel", "Pump upgrade  £90", Rect2(56, 516, 160, 45), _request_purchase.bind("fuel"))
-	_button("coffee", "", Rect2(223, 516, 151, 45), _select_build.bind("coffee"))
-	_button("groceries", "", Rect2(381, 516, 164, 45), _select_build.bind("groceries"))
-	_button("fast_food", "", Rect2(552, 516, 155, 45), _select_build.bind("fast_food"))
-	_button("luxury", "", Rect2(714, 516, 156, 45), _select_build.bind("luxury"))
-	_button("ev", "", Rect2(877, 516, 167, 45), _select_build.bind("ev"))
-	_button("premium", "Premium bays  £175", Rect2(549, 619, 182, 36), _select_build.bind("premium"))
-	_button("bay", "Four bays  £45", Rect2(56, 571, 154, 38), _select_build.bind("parking"))
-	_button("field", "Buy field  £240", Rect2(218, 571, 154, 38), _request_purchase.bind("field"))
-	_button("road", "Road  £2", Rect2(380, 571, 116, 38), _select_build.bind("road"))
-	_button("remove", "Remove road", Rect2(504, 571, 138, 38), _select_build.bind("remove"))
-	_button("rotate", "Rotate", Rect2(650, 571, 118, 38), _rotate)
-	_button("move", "Relocate", Rect2(776, 571, 132, 38), _select_build.bind("move"))
-	_button("cancel", "Cancel", Rect2(916, 571, 128, 38), _cancel_placement)
+	_button("field", "", Rect2(294, 604, 159, 40), _request_purchase.bind("field"))
+	_button("road", "Road £2", Rect2(304, 523, 109, 49), _select_build.bind("road"))
+	_button("remove", "Remove road", Rect2(423, 523, 138, 49), _select_build.bind("remove"))
+	_button("rotate", "Rotate", Rect2(717, 523, 127, 49), _rotate)
+	_button("move", "Relocate", Rect2(571, 523, 136, 49), _select_build.bind("move"))
+	_button("cancel", "Cancel", Rect2(854, 523, 118, 49), _cancel_placement)
 	_button("exit", "", Rect2(56, 619, 142, 36), _road.bind("exit"))
 	_button("entrance", "", Rect2(206, 619, 152, 36), _road.bind("entrance"))
 	_button("tow", "", Rect2(366, 619, 177, 36), _tow)
@@ -925,14 +953,7 @@ func _make_ui() -> void:
 	_button("dismiss", "Dismiss", Rect2(683, 617, 112, 37), _dismiss_receipt)
 	controls.build.icon = UI_ICONS.hammer
 	controls.settings.icon = UI_ICONS.settings
-	controls.fuel.icon = PUMP
-	controls.bay.icon = LOT_SPRITES.parking
 	controls.road.icon = UI_ICONS.road
-	controls.premium.icon = LOT_SPRITES.premium
-	for kind in Phone.SHOPS:
-		controls[kind].add_theme_font_size_override("font_size", 14)
-		if kind != "fuel":
-			controls[kind].icon = LOT_SPRITES[kind]
 
 	var panel := StyleBoxFlat.new()
 	panel.bg_color = PAPER
@@ -963,23 +984,45 @@ func _make_ui() -> void:
 	_button("close", "Done", Rect2(345, 273, 124, 44), _settings, overlay)
 	version_label = _modal_label("v%s" % ProjectSettings.get_setting("application/config/version"), Vector2(31, 320))
 	version_label.add_theme_font_size_override("font_size", 14)
-	_button("phone_home", "Station", Rect2(24, Phone.NAV_Y, 144, 62), _set_page.bind(false, false))
+	_button("phone_home", "Station", Rect2(379, 18, 115, 44), _set_page.bind(false, false))
 	_button("phone_manage", "Manage", Rect2(332, Phone.NAV_Y, 144, 62), _set_page.bind(true, false))
+	controls.phone_home.icon = UI_ICONS.route
+	controls.phone_manage.icon = UI_ICONS.coin
+	controls.desk_manage.icon = UI_ICONS.coin
+	var active_tab := StyleBoxFlat.new()
+	active_tab.bg_color = Color("#3d5a49")
+	active_tab.border_color = AMBER
+	active_tab.set_border_width_all(2)
+	active_tab.set_corner_radius_all(5)
+	for key in ["phone_home", "build", "desk_manage", "phone_manage"]:
+		controls[key].add_theme_stylebox_override("disabled", active_tab)
+		controls[key].add_theme_color_override("font_disabled_color", CREAM)
 	_button("phone_ledger", "Trading", Rect2(225, 68, 116, 58), _toggle_ledger)
-	_button("phone_shops", "Businesses", Rect2(24, 653, 147, 62), _set_phone_tools.bind(false))
-	_button("phone_tools", "Site works", Rect2(175, 653, 147, 62), _set_phone_tools.bind(true))
 	_button("phone_prev", "‹ Plot", Rect2(789, 474, 111, 38), _switch_plot.bind(-1))
 	_button("phone_plot", "", Rect2(906, 474, 137, 38), _switch_plot)
-	_button("catalogue", "More builds", Rect2(738, 619, 150, 36), _open_catalogue.bind("build"))
+	_button("catalogue", "Open build shop", Rect2(58, 521, 230, 125), _open_shop)
+	controls.catalogue.icon = UI_ICONS.hammer
+	controls.catalogue.add_theme_color_override("font_color", FOREST)
+	var shop_primary := StyleBoxFlat.new()
+	shop_primary.bg_color = AMBER
+	shop_primary.border_color = BROWN
+	shop_primary.set_border_width_all(2)
+	shop_primary.set_corner_radius_all(8)
+	controls.catalogue.add_theme_stylebox_override("normal", shop_primary)
 	_button("portfolio", "Portfolio", Rect2(606, 536, 191, 48), _open_catalogue.bind("portfolio"))
 	_button("vehicles", "Vehicle collection", Rect2(805, 536, 205, 48), _open_catalogue.bind("vehicles"))
 	_button("phone_zoom", "", Rect2(233, 89, 106, 61), _zoom_plot)
-	_button("phone_confirm", "Confirm", Rect2(267, 928, 209, 61), _confirm_tile)
+	_button("phone_confirm", "Confirm", Rect2(862, 603, 168, 45), _confirm_tile)
+	_button("goal_shop", "See upgrades", Rect2(803, 614, 232, 39), _shop_from_station)
+	_button("all_trading", "All businesses", Rect2(73, 493, 171, 40), _open_catalogue.bind("ledger"))
 	var investment_rect := Rect2(608, 213, 405, 45)
 	for kind: String in INVESTMENTS:
 		_button("invest_" + kind, "", investment_rect, _select_investment.bind(kind))
 		investment_rect.position.y += 55
 	_make_catalogue()
+	add_child(shop)
+	shop.dismissed.connect(_close_shop)
+	shop.chosen.connect(_choose_shop_item)
 	for key: String in controls:
 		var button: Button = controls[key]
 		desktop_controls[key] = Rect2(button.position, button.size)
@@ -995,65 +1038,67 @@ func _modal_label(title: String, position: Vector2, heading := false) -> Label:
 	return label
 
 func _refresh_ui() -> void:
-	controls.settings.show()
-	controls.build.show()
-	for key in ["toggle", "motion", "binding", "fullscreen", "close"]:
-		controls[key].show()
+	var available := not settings_open and not shop.visible and catalogue_mode.is_empty()
+	for key in ["settings", "build", "phone_home"]:
+		controls[key].visible = not shop.visible
+	controls.build.text = "Build"
+	controls.build.disabled = not available or building
+	controls.phone_home.disabled = not available or (not building and not managing)
+	controls.phone_manage.disabled = not available or managing
+	controls.desk_manage.disabled = not available or managing
+	controls.desk_manage.visible = not portrait and not shop.visible
+	controls.phone_manage.visible = portrait and not shop.visible
 	controls.fullscreen.text = "Exit full screen" if get_window().mode == Window.MODE_FULLSCREEN else "Full screen"
-	controls.build.text = "Build" if portrait else ("Roadside" if building else "Construction")
-	controls.build.disabled = settings_open
-	var available := not settings_open and catalogue_mode.is_empty()
-	controls.catalogue.visible = building and available
+	overlay.visible = settings_open
+	for key in ["toggle", "motion", "binding", "fullscreen", "close"]:
+		controls[key].visible = settings_open
+	for key in ["catalogue", "phone_plot", "phone_prev", "field", "road", "remove", "rotate", "cancel", "move"]:
+		controls[key].visible = building and available
+	controls.catalogue.tooltip_text = "Open the build shop (B)"
+	controls.phone_plot.text = "Plot %d ›" % (phone_plot + 1)
+	controls.field.text = "Buy land  %s" % _money(layout.land_cost(), false)
+	controls.rotate.disabled = not Layout.FOOTPRINTS.has(_placement_kind()) and not D.CATALOGUE.has(_placement_kind())
+	controls.cancel.disabled = placement.is_empty() and phone_purchase.is_empty()
+	controls.phone_zoom.visible = portrait and building and available
+	controls.phone_zoom.text = "Zoom out" if phone_zoom else "Zoom in"
+	controls.phone_confirm.visible = building and available
+	controls.phone_confirm.disabled = not _can_confirm()
+	controls.phone_confirm.text = "Buy land" if not phone_purchase.is_empty() else ("Place" if placement not in ["", "remove", "move"] else "Confirm")
+	var goal := _station_goal() if available and not building and not managing else {}
+	controls.goal_shop.visible = not goal.is_empty() and receipt.is_empty() and economy.abandoned == 0
+	controls.goal_shop.text = str(goal.get("action", "Browse builds"))
+	controls.all_trading.visible = managing and available and (not portrait or showing_ledger)
+	controls.phone_ledger.visible = portrait and managing and available
+	controls.phone_ledger.text = "Operations" if showing_ledger else "Trading"
+	controls.settings.position = Vector2(346, 89) if portrait and building else Vector2(346, 68) if portrait else Vector2(941, 18)
+
 	controls.portfolio.visible = managing and available
 	controls.vehicles.visible = managing and available
-	controls.phone_plot.visible = building and available
-	controls.phone_prev.visible = building and available
-	controls.phone_plot.text = "Plot %d ›" % (phone_plot + 1)
-	controls.desk_manage.visible = not portrait and available
-	controls.desk_manage.text = "Roadside" if managing else "Manage"
 	for kind: String in INVESTMENTS:
 		var button: Button = controls["invest_" + kind]
-		button.visible = managing and not showing_ledger and not settings_open
+		button.visible = managing and not showing_ledger and available
 		button.text = _investment_label(kind)
 		button.disabled = economy.investment_cost(kind) < 0
-	overlay.visible = settings_open
-	for key in ["fuel", "coffee", "groceries", "fast_food", "luxury", "ev", "premium", "bay", "field", "exit", "entrance", "tow", "road", "remove", "rotate", "cancel", "move"]:
-		controls[key].visible = building and not settings_open
-	for key in ["coffee", "groceries", "fast_food", "luxury", "ev"]:
-		var item: Dictionary = B.FACILITIES[key]
-		controls[key].text = "%s   %s" % ["Atelier" if key == "luxury" else item.label, _money(item.cost, false)]
-	controls.fuel.disabled = economy.levels.fuel > 1
-	controls.field.disabled = false
-	controls.field.text = "Buy land  %s" % _money(layout.land_cost(), false)
-	controls.roadside_tow.visible = not building and not settings_open and economy.abandoned > 0
-	controls.dismiss.visible = not building and not settings_open and not receipt.is_empty()
-	controls.roadside_tow.text = "Tow all (%d) · Free" % economy.abandoned
+	for key in ["exit", "entrance", "tow"]:
+		controls[key].visible = managing and not showing_ledger and available
+	controls.tow.disabled = economy.abandoned == 0
 	controls.exit.text = "Block exit" if economy.exit_open else "Open exit"
 	controls.entrance.text = "Block entrance" if economy.entrance_open else "Open entrance"
 	controls.tow.text = "Tow all (%d) · Free" % economy.abandoned
-	controls.tow.disabled = economy.abandoned == 0
+	controls.roadside_tow.text = controls.tow.text
+	controls.roadside_tow.visible = available and not building and not managing and economy.abandoned > 0
+	controls.dismiss.visible = available and not building and not managing and not receipt.is_empty()
 	controls.toggle.text = "Press to toggle" if hold.toggle else "Hold to spin"
 	controls.motion.text = "Reduced motion" if reduced_motion else "Full animation"
-	if managing and not portrait:
-		for key in ["exit", "entrance", "tow"]:
-			controls[key].visible = not settings_open
-	controls.roadside_tow.visible = controls.roadside_tow.visible and not managing
-	controls.dismiss.visible = controls.dismiss.visible and not managing
 	controls.binding.text = "Press a new key" if rebinding else "Spin key: " + OS.get_keycode_string(input_binding)
-
-	if portrait:
-		_refresh_phone_buttons()
-	else:
-		controls.rotate.disabled = false
-		controls.cancel.disabled = false
-		for key in ["phone_home", "phone_manage", "phone_ledger", "phone_shops", "phone_tools", "phone_zoom", "phone_confirm"]:
-			controls[key].hide()
 
 	if not catalogue_mode.is_empty():
 		for key in controls:
 			if not str(key).begins_with("cat_"):
 				controls[key].hide()
 	catalogue_panel.visible = not catalogue_mode.is_empty()
+	if shop.visible:
+		shop.refresh_wallet(economy.cash)
 
 func _resize_ui() -> void:
 	var available := get_viewport_rect().size
@@ -1074,7 +1119,7 @@ func _resize_ui() -> void:
 		var button: Button = controls[key]
 		var rect: Rect2 = Phone.CONTROLS.get(key, desktop_controls[key]) if portrait else desktop_controls[key]
 		button.position = rect.position
-		button.add_theme_font_size_override("font_size", 17 if portrait else (14 if key in Phone.SHOPS else 15))
+		button.add_theme_font_size_override("font_size", 17 if portrait else 15)
 		button.size = rect.size
 	if portrait and building:
 		controls.settings.position = Vector2(346, 89)
@@ -1082,40 +1127,8 @@ func _resize_ui() -> void:
 	overlay.size = Vector2(468, 418) if portrait else Vector2(500, 347)
 	version_label.position.y = 378 if portrait else 320
 	_resize_catalogue()
+	shop.arrange(portrait)
 	queue_redraw()
-
-func _refresh_phone_buttons() -> void:
-	controls.build.visible = not settings_open
-	controls.build.disabled = building
-	controls.settings.position = Vector2(346, 89) if building else Vector2(346, 68)
-	controls.phone_home.visible = not settings_open
-	controls.phone_home.disabled = not building and not managing
-	controls.phone_manage.visible = not settings_open
-	controls.phone_manage.disabled = managing
-	controls.phone_ledger.visible = managing and not settings_open
-	controls.phone_ledger.text = "Operations" if showing_ledger else "Trading"
-	for key in Phone.SHOPS:
-		controls[key].visible = building and not site_tools and not settings_open
-	for key in Phone.SITE_TOOLS:
-		controls[key].visible = building and site_tools and not settings_open
-	for key in ["phone_shops", "phone_tools", "phone_plot", "phone_zoom", "phone_confirm"]:
-		controls[key].visible = building and not settings_open
-	controls.phone_shops.disabled = not site_tools
-	controls.phone_tools.disabled = site_tools
-	controls.phone_plot.text = "Plot %d ›" % (phone_plot + 1)
-	controls.phone_zoom.text = "Zoom out" if phone_zoom else "Zoom in"
-	controls.phone_confirm.disabled = not _phone_can_confirm()
-	controls.rotate.disabled = not Layout.FOOTPRINTS.has(_placement_kind())
-	controls.cancel.disabled = placement.is_empty() and phone_purchase.is_empty()
-	for key in ["exit", "entrance", "tow"]:
-		controls[key].visible = managing and not showing_ledger and not settings_open
-	controls.roadside_tow.visible = not building and not managing and not settings_open and economy.abandoned > 0
-	controls.dismiss.visible = not building and not managing and not settings_open and not receipt.is_empty()
-	controls.luxury.text = "Atelier   %s" % _money(B.FACILITIES.luxury.cost, false)
-
-func _set_phone_tools(value: bool) -> void:
-	_cancel_placement()
-	site_tools = value
 
 func _switch_plot(direction: int = 1) -> void:
 	phone_plot = posmod(phone_plot + direction, layout.plot_count + 1)
@@ -1136,20 +1149,21 @@ func _phone_map_input(point: Vector2) -> void:
 	if not Phone.GRID.has_point(point):
 		return
 	var zone := _phone_grid_zone()
-	var tile := zone.position + Vector2i((point - Phone.GRID.position) / (Phone.GRID.size.x / zone.size.x))
+	_pick_map_tile(zone.position + Vector2i((point - Phone.GRID.position) / (Phone.GRID.size.x / zone.size.x)))
+	get_viewport().set_input_as_handled()
+
+func _pick_map_tile(tile: Vector2i) -> void:
+	if not phone_purchase.is_empty():
+		return
 	if placement.is_empty():
 		_edit(tile)
 	else:
 		selected_tile = tile
-	get_viewport().set_input_as_handled()
 
 func _placement_kind() -> String:
 	return str(layout.lots[move_index].type) if placement == "move" and move_index >= 0 else placement
 
 func _request_purchase(kind: String) -> void:
-	if not portrait:
-		_commit_purchase(kind)
-		return
 	_cancel_placement()
 	phone_purchase = kind
 
@@ -1159,7 +1173,7 @@ func _commit_purchase(kind: String) -> void:
 	else:
 		_buy_field()
 
-func _phone_can_confirm() -> bool:
+func _can_confirm() -> bool:
 	if not phone_purchase.is_empty():
 		return economy.cash >= _cost(phone_purchase)
 	if selected_tile.x < 0 or placement.is_empty():
@@ -1171,7 +1185,7 @@ func _phone_can_confirm() -> bool:
 	return layout.can_place(placement, selected_tile, facing) and economy.cash >= _cost(placement)
 
 func _confirm_tile() -> void:
-	if not building or not portrait or not _phone_can_confirm():
+	if not building or not _can_confirm():
 		return
 	if not phone_purchase.is_empty():
 		var kind := phone_purchase
@@ -1218,10 +1232,10 @@ func _draw() -> void:
 	draw_rect(Rect2(0, 0, 1100, 75), FOREST)
 	draw_rect(Rect2(0, 70, 1100, 4), Color("#b59160"))
 	draw_texture_rect(UI_ICONS.route, Rect2(44, 18, 52, 52), false)
-	_heading("Motorway Tycoon", 109, 53, 35, CREAM)
-	_hud_panel(Rect2(584, 17, 174, 52), Color("#ead09d"), PAPER_DARK)
-	draw_texture(UI_ICONS.coin, Vector2(596, 31))
-	_hud_text(_money(economy.cash), 628, 53, 23, 119, BROWN)
+	_heading("Motorway Tycoon", 99, 49, 29, CREAM)
+	_hud_panel(Rect2(741, 13, 181, 52), Color("#ead09d"), PAPER_DARK)
+	draw_texture(UI_ICONS.coin, Vector2(753, 26))
+	_hud_text(_money(economy.cash), 785, 49, 22, 124, BROWN)
 	if building:
 		_draw_construction_hud()
 	elif managing:
@@ -1264,7 +1278,7 @@ func _draw_world() -> void:
 		_car_body(Vector2(lerpf(57, 346, arrival_phase), 183), 0, next_car_color, -1)
 	_draw_character()
 	if economy.volunteer_staff:
-		draw_texture(_sprite("crew"), Vector2(311, 345))
+		draw_texture(_sprite("crew"), Vector2(350, 221))
 	if economy.recovery_level > 0:
 		draw_texture(_sprite("recovery_%d" % economy.recovery_level), Vector2(665, 391))
 	draw_set_transform_matrix(Transform2D.IDENTITY)
@@ -1290,7 +1304,7 @@ func _draw_management_desk() -> void:
 		var label := "Petrol" if kind == "fuel" else str(_business_info(kind).get("label", kind.capitalize()))
 		_hud_text("%s · %s/min · %.1f / %.1f sales/min" % [label, _money(sale.earnings), sale.sold, sale.capacity], 71, y, 17, 505, BROWN)
 		y += 32
-		if y > 504:
+		if y > 467:
 			break
 	_heading("Advertising & recovery", 609, 201, 21, BROWN)
 	_hud_text(_recovery_status(), 613, 449, 16, 398, MUTED_INK)
@@ -1304,12 +1318,15 @@ func _recovery_status() -> String:
 
 func _draw_construction_hud() -> void:
 	_hud_panel(Rect2(43, 465, 1014, 200), PAPER, PAPER_DARK)
-	_heading("Construction", 58, 498, 25, BROWN)
-	_text("%s/min  ·  %d usable bays" % [_money(economy.earnings(false)), economy.connected_bays()], 272, 497, 16, GREEN_TEXT)
-	draw_line(Vector2(58, 565), Vector2(1042, 565), PAPER_DARK, 2)
-	draw_line(Vector2(58, 614), Vector2(1042, 614), PAPER_DARK, 2)
-	var instruction := notice if not notice.is_empty() else "Choose a tool or select a building to inspect it."
-	_hud_text(instruction, 549, 497, 14, 233, BROWN)
+	_heading("Build the station", 58, 499, 24, BROWN)
+	_text("%s/min  ·  %d usable bays" % [_money(economy.earnings(false)), economy.connected_bays()], 320, 499, 16, GREEN_TEXT)
+	draw_line(Vector2(301, 588), Vector2(1027, 588), PAPER_DARK, 2)
+	var status := notice if not notice.is_empty() else "Pick a building, then select a site on the map."
+	if not phone_purchase.is_empty():
+		status = "Next plot · %s" % _money(layout.land_cost(), false)
+	elif selected_tile.x >= 0:
+		status = "Site selected · press Place" if _can_confirm() else "Needs owned, empty ground and enough cash"
+	_hud_text(status, 469, 628, 15, 371, BROWN)
 
 func _draw_roadside_hud() -> void:
 	_hud_panel(Rect2(43, 469, 618, 117), PAPER, PAPER_DARK)
@@ -1324,8 +1341,9 @@ func _draw_roadside_hud() -> void:
 	_hud_panel(Rect2(671, 469, 386, 117), FOREST, Color("#9d855e"))
 	_hud_panel(SPIN_AREA, Color("#f8dc95") if hold.active else Color("#e6b773"), Color("#e0e6a8") if focused else Color("#aa744b"))
 	draw_texture_rect(UI_ICONS.spin, Rect2(698, 508, 35, 35), false)
-	var title := "Spinning sign" if hold.active else ("Press to spin" if hold.toggle else "Hold to spin")
+	var title := _spin_label(false)
 	_heading(title, 744, 534, 23, BROWN)
+	_draw_discovery(Rect2(43, 423, 325, 35))
 	var key := OS.get_keycode_string(input_binding)
 	var key_width := clampf(BODY_FONT.get_string_size(key, HORIZONTAL_ALIGNMENT_LEFT, -1, 14).x + 20, 58, 104)
 	var key_rect := Rect2(1042 - key_width, 510, key_width, 32)
@@ -1338,9 +1356,8 @@ func _draw_roadside_hud() -> void:
 		_heading(lines[0] if not receipt.is_empty() else "Parking needs attention", 60, 627, 19, BROWN)
 		var absence := _absence_summary()
 		_hud_text(absence if not absence.is_empty() else (" · ".join(lines.slice(1)) if lines.size() > 1 else "%d abandoned vehicles" % economy.abandoned), 61, 649, 14, 600, MUTED_INK)
-	elif not notice.is_empty():
-		_hud_panel(Rect2(43, 598, 1014, 67), PAPER, PAPER_DARK)
-		_hud_text(notice, 61, 638, 16, 970, BROWN)
+	else:
+		_draw_station_goal(Rect2(43, 598, 1014, 67), false)
 
 
 func _barrier(point: Vector2) -> void:
@@ -1348,34 +1365,8 @@ func _barrier(point: Vector2) -> void:
 	draw_line(point + Vector2(-6, 4), point + Vector2(5, -3), Color("#c85f4e"), 8)
 
 func _draw_character() -> void:
-	var base := Vector2(240, 398)
-	draw_circle(base + Vector2(0, 15), 25, Color("#718658"))
-	draw_line(base + Vector2(-8, 0), base + Vector2(-12, 18), INK, 7)
-	draw_line(base + Vector2(8, 0), base + Vector2(12, 18), INK, 7)
-	var jacket := [Color("#c77454"), Color("#4e8d83"), Color("#8d7ca4")][economy.outfit] as Color
-	draw_rect(Rect2(base + Vector2(-13, -25), Vector2(26, 29)), jacket)
-	draw_rect(Rect2(base + Vector2(-8, -43), Vector2(17, 17)), Color("#dca27e"))
-	draw_rect(Rect2(base + Vector2(-12, -47), Vector2(24, 8)), Color("#543f3c"))
-	draw_rect(Rect2(base + Vector2(-8, -50), Vector2(15, 4)), Color("#755047"))
-	draw_rect(Rect2(base + Vector2(4, -36), Vector2(2, 2)), INK)
-	draw_rect(Rect2(base + Vector2(-11, -19), Vector2(7, 22)), jacket.darkened(0.22))
-	draw_rect(Rect2(base + Vector2(3, -21), Vector2(7, 20)), jacket.lightened(0.28))
-	var center := base + Vector2(35, -12 - 56 * lift)
-	draw_line(base + Vector2(11, -19), center + Vector2(0, 13), Color("#edba92"), 6)
-	var sign_tier := B.SIGN_ORDER.find(economy.sign_message)
-	var sign_tint := [AMBER, Color("#bce4b5"), Color("#f8e9a5")][sign_tier] as Color
-	var angle := sin(clock * (12.0 + sign_tier * 2.5)) * (0.76 + sign_tier * 0.12) * lift if not reduced_motion else 0.0
-	_world_sprite_transform(center, angle)
-	draw_rect(Rect2(-55, -16, 110, 32), Color("#684635"))
-	draw_rect(Rect2(-52, -13, 104, 26), sign_tint)
-	_text(B.SIGNS[economy.sign_message].label, -43, 6, 18 if sign_tier == 0 else 13, INK)
-	draw_polyline(PackedVector2Array([Vector2(34, -5), Vector2(42, 0), Vector2(34, 5)]), INK, 2, true)
-	draw_line(Vector2(26, 0), Vector2(42, 0), INK, 2, true)
-	_world_sprite_transform(Vector2.ZERO)
-	if hold.active and reduced_motion:
-		draw_circle(center + Vector2(62, 0), 5, MINT)
-	if focused:
-		draw_arc(base + Vector2(0, 15), 30, 0.0, TAU, 32, MINT, 2.0, true)
+	var tier := B.SIGN_ORDER.find(economy.sign_message)
+	Spinner.render(self, world_transform, routine_time, lift, economy.outfit, tier, B.SIGNS[economy.sign_message].label, reduced_motion, focused)
 
 func _car_position(t: float, visit: bool, bay: Vector2) -> Vector2:
 	if not visit:
@@ -1450,9 +1441,9 @@ func _draw_grid() -> void:
 		var icon_size := rect.size - Vector2(3, 3)
 		draw_texture_rect(icon, Rect2(rect.position + Vector2(1, 1), icon_size), false)
 	var mouse := get_local_mouse_position()
-	if placement.is_empty() or not SITE.has_point(mouse):
+	if placement.is_empty() or (selected_tile.x < 0 and not SITE.has_point(mouse)):
 		return
-	var tile := Vector2i((mouse - GRID) / TILE) + Vector2i(_desktop_plot_origin(), 0)
+	var tile := selected_tile if selected_tile.x >= 0 else Vector2i((mouse - GRID) / TILE) + Vector2i(_desktop_plot_origin(), 0)
 	var kind: String = layout.lots[move_index].type if placement == "move" and move_index >= 0 else placement
 	var area := layout.footprint(kind, tile, facing)
 	var rect := _tile_rect(area)
@@ -1672,7 +1663,7 @@ func _draw_phone() -> void:
 		draw_rect(full, Color(0.07, 0.10, 0.08, 0.68))
 
 func _draw_phone_station() -> void:
-	_heading("Your station", 20, 105, 24, CREAM)
+	_heading("Station", 20, 105, 25, CREAM)
 	_hud_panel(Rect2(18, 139, 464, 109), PAPER, PAPER_DARK)
 	_heading("Station earnings", 37, 168, 19, BROWN)
 	_text("%s/min" % _money(economy.earnings(hold.active)), 35, 207, 29, GREEN_TEXT)
@@ -1683,6 +1674,7 @@ func _draw_phone_station() -> void:
 	var status := "%.1f arrivals/min  ·  %d usable bays" % [economy.admissions(hold.active), economy.connected_bays()]
 	var traffic_note := economy.event_label() if economy.event_active() and condition.is_empty() else status if condition.is_empty() else condition
 	_hud_text(traffic_note, 38, 230, 15, 422, MUTED_INK)
+	_draw_discovery(Rect2(18, 253, 320, 38))
 	if not receipt.is_empty() or economy.abandoned > 0:
 		_hud_panel(Rect2(18, 616, 464, 186), PAPER, PAPER_DARK)
 		var lines := receipt.split(" · ")
@@ -1691,25 +1683,11 @@ func _draw_phone_station() -> void:
 			_hud_text(lines[0].trim_prefix("While away  "), 36, 686, 25, 432, GREEN_TEXT)
 		_hud_text(_absence_summary().get_slice("  ·  Congestion", 0), 36, 705, 14, 430, MUTED_INK)
 		_text("%d abandoned  ·  %d free after towing" % [economy.abandoned, economy.connected_bays() + economy.abandoned - economy.disconnected_abandoned], 36, 725, 16, MUTED_INK)
-	elif not notice.is_empty():
-		_hud_panel(Rect2(18, 618, 464, 73), PAPER, PAPER_DARK)
-		_hud_text(notice, 36, 662, 18, 428, BROWN)
-	elif not hold.active and not focused:
-		_hud_panel(Rect2(18, 614, 464, 90), FOREST, PAPER_DARK)
-		_heading("Give passing drivers a wave", 24, 654, 22, CREAM)
-		_text("Hold the sign up to bring more cars in.", 25, 687, 18, CREAM)
-	elif economy.levels.fuel == 1 and economy.levels.coffee == 0:
-		_hud_panel(Rect2(18, 614, 464, 90), FOREST, PAPER_DARK)
-		_heading("First investment", 24, 653, 22, CREAM)
-		var remaining := maxf(0.0, float(B.FACILITIES.fuel.cost) - economy.cash)
-		_text("%s to a pump upgrade" % _money(remaining) if remaining > 0.0 else "A pump upgrade is ready in Build.", 25, 687, 18, CREAM)
-	elif not layout.field_owned:
-		_hud_panel(Rect2(18, 614, 464, 90), FOREST, PAPER_DARK)
-		_heading("Expand the station", 24, 653, 22, CREAM)
-		_text("Buy the neighbouring field in Site works.", 25, 687, 18, CREAM)
+	else:
+		_draw_station_goal(Rect2(18, 615, 464, 176), true)
 	_hud_panel(Phone.SPIN, Color("#f8dc95") if hold.active else Color("#e6b773"), Color("#e0e6a8") if focused else Color("#aa744b"))
 	draw_texture_rect(UI_ICONS.spin, Rect2(51, 852, 38, 38), false)
-	var action := "Spinning sign" if hold.active else ("Tap to spin" if hold.toggle else "Hold to spin")
+	var action := _spin_label(true)
 	_heading(action, 113, 883, 33, BROWN)
 
 func _draw_phone_build() -> void:
@@ -1898,11 +1876,6 @@ func _catalogue_update() -> void:
 	catalogue_entries.clear()
 	catalogue_note.text = ""
 	match catalogue_mode:
-		"build":
-			catalogue_heading.text = "Construction catalogue"
-			catalogue_note.text = "Choose a building, then place it on owned land. Landmark prices show the first instalment."
-			for key: String in D.CATALOGUE:
-				catalogue_entries.append({"key": key, "text": "%s · %s" % [D.CATALOGUE[key].label, _money(_cost(key), false)], "art": key})
 		"project":
 			var lot := layout.lots[project_index]
 			var phase := int(lot.get("phase", 0))
@@ -1928,6 +1901,13 @@ func _catalogue_update() -> void:
 				var vehicle: Dictionary = D.VEHICLES[key]
 				var label := str(vehicle.label) if economy.discoveries.has(key) else "Undiscovered"
 				catalogue_entries.append({"key": key, "text": "%s · %s" % [label, vehicle.rarity], "art": "vehicle_" + key, "disabled": not economy.discoveries.has(key)})
+		"ledger":
+			catalogue_heading.text = "Business ledger"
+			catalogue_note.text = "Income per minute and service capacity for connected and planned businesses."
+			var forecast := economy.forecast(false)
+			for key: String in forecast.sales:
+				var sale: Dictionary = forecast.sales[key]
+				catalogue_entries.append({"key": key, "text": "%s  ·  %s/min" % [_lot_title(key), _money(sale.earnings)], "art": key})
 		"portfolio":
 			var rank := economy.prestige_level()
 			catalogue_heading.text = ["Portfolio", "Regional operator", "Commercial group", "Motorway empire"][rank]
@@ -1985,9 +1965,6 @@ func _pick_catalogue(row: int) -> void:
 	var item := catalogue_entries[index]
 	var key := str(item.key)
 	match catalogue_mode:
-		"build":
-			_select_build(key)
-			_close_catalogue()
 		"project":
 			_fund_project()
 		"inspector":
@@ -1997,6 +1974,9 @@ func _pick_catalogue(row: int) -> void:
 				_portfolio_invest(key, str(item.brand), str(item.text))
 		"vehicles":
 			catalogue_note.text = "Recorded visitor · %s" % D.VEHICLES[key].label
+		"ledger":
+			var sale: Dictionary = economy.forecast(false).sales[key]
+			catalogue_note.text = "%s sells %.1f of %.1f services/min. Demand is %.1f/min." % [_lot_title(key), sale.sold, sale.capacity, sale.requested]
 
 func _tier_cost(lot: Dictionary) -> int:
 	return roundi(float(_business_info(lot.type).cost) * 0.65 * int(lot.get("tier", 1)))
@@ -2068,3 +2048,151 @@ func _portfolio_invest(action: String, brand: String, label: String) -> void:
 		catalogue_note.text = "Portfolio updated. Your world and existing progress have been kept."
 	else:
 		catalogue_note.text = "%s more needed." % _money(maxf(0.0, cost - economy.cash))
+
+func _spin_label(touch: bool) -> String:
+	if hold.active:
+		return "Spinning sign" if reduced_motion else Spinner.TRICKS[Spinner.trick_index(routine_time)]
+	if hold.toggle:
+		return "Tap to spin" if touch else "Press to spin"
+	return "Hold to spin"
+
+func _open_shop() -> void:
+	_cancel_hold()
+	shop.arrange(portrait)
+	shop.present(_shop_inventory(), economy.cash)
+	_refresh_ui()
+
+func _close_shop() -> void:
+	shop.search.release_focus()
+	shop.hide()
+	_save_station()
+	_refresh_ui()
+
+func _choose_shop_item(kind: String) -> void:
+	_close_shop()
+	if kind == "fuel":
+		_commit_purchase(kind)
+	else:
+		_select_build(kind)
+		notice = "%s selected · choose an open site" % _shop_title(kind)
+	_refresh_ui()
+
+func _shop_inventory() -> Array[Dictionary]:
+	var items: Array[Dictionary] = []
+	for kind: String in ["fuel", "coffee", "groceries", "fast_food", "luxury", "ev", "parking", "premium"] + D.CATALOGUE.keys():
+		var data := _business_info(kind)
+		var group := _shop_group(kind, data)
+		var footprint := layout.footprint(kind, Vector2i.ZERO, 0).size
+		var capacity := _shop_capacity(kind, data)
+		var rules := "%d × %d tiles. Requires road frontage to trade." % [footprint.x, footprint.y]
+		if kind == "fuel":
+			rules = "Improves the existing forecourt immediately."
+		elif kind == "garden_decor":
+			rules = "Landscaping can be placed without a road connection."
+		elif D.is_project(kind):
+			rules = "First instalment. %s total across the site and five stages." % _money(float(data.cost), false)
+		var preview := PUMP if kind == "fuel" else _sprite(kind)
+		items.append({
+			"key": kind, "name": _shop_title(kind), "cost": _cost(kind), "group": group, "art": preview,
+			"short": capacity, "stats": capacity + _shop_benefit(kind, data), "rules": rules,
+			"installed": kind == "fuel" and economy.levels.fuel > 1,
+		})
+	items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a.cost < b.cost)
+	return items
+
+func _shop_title(kind: String) -> String:
+	return "Pump upgrade" if kind == "fuel" else _lot_title(kind)
+
+func _shop_group(kind: String, data: Dictionary) -> String:
+	if D.is_project(kind):
+		return "Landmarks"
+	if kind in ["coffee", "fast_food", "bakery", "dining"]:
+		return "Food"
+	if kind in ["groceries", "luxury"] or data.get("role") in ["retail", "convenience"]:
+		return "Retail"
+	if _parking_count(kind) > 0 or kind in ["gantry", "garden_decor"]:
+		return "Site"
+	return "Services"
+
+func _shop_capacity(kind: String, data: Dictionary) -> String:
+	if kind == "fuel":
+		return "4 → 5 fuel sales/min"
+	var bays := _parking_count(kind)
+	if bays > 0:
+		return "%d parking bays" % bays
+	if data.has("capacity"):
+		return "%.1f sales/min · %s net per sale" % [float(data.capacity), _money(float(data.net))]
+	if data.has("road"):
+		return "+%.0f road capacity/min" % float(data.road)
+	return "Decoration" if kind == "garden_decor" else "Unlocks the corporate portfolio"
+
+func _shop_benefit(kind: String, data: Dictionary) -> String:
+	match kind:
+		"coffee": return ". Nearby EV charging can add coffee sales."
+		"ev": return ". Adds two dedicated charging bays."
+		"premium": return ". Can improve sales for nearby boutiques."
+		"parking": return ". Adds headroom when the site is busy or unattended."
+		"fuel": return ". Earns more when existing pumps reach capacity."
+	if data.has("pull"):
+		return ". Attracts visitors who choose this destination."
+	return ""
+
+func _station_goal() -> Dictionary:
+	var shops := ["convenience", "coffee", "groceries", "fast_food", "bakery", "supermarket", "luxury", "clothes", "electronics", "dining"]
+	var has_shop := false
+	for kind: String in shops:
+		if economy.levels[kind] > 0:
+			has_shop = true
+			break
+	if not has_shop:
+		return _goal("Open your first shop", "Miles Better", _cost("convenience"), "Retail")
+	if economy.levels.fuel == 1:
+		return _goal("Upgrade the forecourt", "Pump upgrade", _cost("fuel"), "Services")
+	if not layout.field_owned:
+		return _goal("Expand to the next plot", "Land", layout.land_cost(), "")
+	if economy.levels.ev == 0:
+		return _goal("Welcome EV drivers", "Watt Now?", _cost("ev"), "Services")
+	if economy.completed_projects == 0:
+		return _goal("Plan your first landmark", "Skypark reservation", _cost("multistorey"), "Landmarks")
+	return {}
+
+func _goal(title: String, label: String, price: int, group: String) -> Dictionary:
+	var remaining := float(price) - economy.cash
+	var line := "%s · %s to go" % [label, _money(remaining)] if remaining > 0.0 else "%s · %s ready to spend" % [label, _money(price, false)]
+	return {"title": title, "line": line, "price": price, "group": group, "action": "Review next plot" if group.is_empty() else "Browse " + group.to_lower()}
+
+func _draw_station_goal(rect: Rect2, compact: bool) -> void:
+	var goal := _station_goal()
+	if goal.is_empty() and notice.is_empty():
+		return
+	_hud_panel(rect, FOREST, PAPER_DARK)
+	var base := rect.position
+	if goal.is_empty():
+		_hud_text(notice, base.x + 18, base.y + 37, 15, rect.size.x - 36, CREAM)
+		return
+	_heading(goal.title, base.x + 18, base.y + (42 if compact else 28), 21, CREAM)
+	_hud_text(goal.line, base.x + 18, base.y + (76 if compact else 51), 15, rect.size.x - 36, MINT)
+	var track := Rect2(base + (Vector2(19, 88) if compact else Vector2(440, 32)), Vector2(425 if compact else 295, 5))
+	draw_rect(track, Color("#587266"))
+	if goal.price > 0:
+		draw_rect(Rect2(track.position, Vector2(track.size.x * clampf(economy.cash / goal.price, 0.0, 1.0), track.size.y)), AMBER)
+
+func _draw_discovery(rect: Rect2) -> void:
+	if clock >= discovery_until:
+		return
+	_hud_panel(rect, FOREST, PAPER_DARK)
+	_hud_text(discovery_message, rect.position.x + 13, rect.position.y + 24, 15, rect.size.x - 20, CREAM)
+
+func _shop_from_station() -> void:
+	var goal := _station_goal()
+	if goal.is_empty():
+		return
+	_set_page(false, true)
+	var group := str(goal.group)
+	if group.is_empty():
+		_request_purchase("field")
+		return
+	shop.category = maxi(0, BuildShop.GROUPS.find(group))
+	shop.affordable_only = false
+	shop.search.clear()
+	_open_shop()

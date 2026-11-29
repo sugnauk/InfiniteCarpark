@@ -55,3 +55,9 @@ XDG_DATA_HOME="$empire_data" godot --headless --script tests/empire.gd
 ## Release version
 
 Update `application/config/version` in `project.godot` when cutting a release. The title screen and station settings display this value. The station save schema is versioned separately.
+
+## Controls in v0.4.0
+
+Hold the roadside spinner, the sign button, or the assigned key to run the four-trick routine. In Build, open the shop to browse, filter or search the full catalogue. Select a build, pick a map tile, and confirm placement. On desktop, B opens the shop, R rotates a footprint, Enter confirms a valid placement and Escape cancels or closes the current overlay. Manage contains the full business ledger.
+
+The [interface playbook](docs/interface-research.md) records the research and implemented improvement list.

@@ -102,13 +102,16 @@ func _run() -> void:
 	station._save_station()
 	var resumed = load("res://main.tscn").instantiate()
 	root.add_child(resumed)
-	check(not resumed.hold.active and roundi(resumed.economy.cash) == 24720, "Refresh settles at passive rate")
+	check(not resumed.hold.active and roundi(resumed.receipt_metrics.earnings) == 18720, "Refresh credits the passive eight-hour receipt")
+	var before_reload: float = resumed.settled_at
 	var reloaded = load("res://main.tscn").instantiate()
 	root.add_child(reloaded)
-	check(roundi(reloaded.economy.cash) == 24720, "Reload does not settle the same absence twice")
+	var live_trading_tolerance := 1.0 + (Time.get_unix_time_from_system() - before_reload) * 780.0 / 60.0
+	check(absf(reloaded.economy.cash - resumed.economy.cash) <= live_trading_tolerance and roundi(reloaded.receipt_metrics.earnings) == 18720, "Reload preserves the original receipt without crediting it again")
 	check(reloaded.blocked_bays.size() == 6, "Six bay assignments persist")
+	var before_tow: float = reloaded.economy.cash
 	reloaded._tow()
-	check(reloaded.economy.connected_bays() == 12 and roundi(reloaded.economy.cash) == 24720, "Free towing restores capacity")
+	check(reloaded.economy.connected_bays() == 12 and reloaded.economy.cash >= before_tow, "Free towing restores capacity without a debit")
 	reloaded._select_build("remove")
 	reloaded._edit(Vector2i(8, 1))
 	check(reloaded.economy.earnings(false) == 0, "Removing the connected exit route stops sales")
@@ -160,5 +163,24 @@ func _run() -> void:
 	reopened._select_investment("billboard")
 	check(reopened.economy.billboard, "Second press commits the quoted investment")
 
+	var spinner = preload("res://spinner_performance.gd")
+	check([spinner.trick_index(0.3), spinner.trick_index(2.0), spinner.trick_index(4.0), spinner.trick_index(6.0)] == [0, 1, 2, 3], "Spinner routine cycles through all four tricks")
+	reopened.portrait = false
+	reopened._set_page(false, true)
+	reopened._open_shop()
+	var balance: float = reopened.economy.cash
+	check(reopened.shop.visible and reopened.shop.entries.size() > 35, "Shop includes the whole build inventory")
+	reopened.shop._switch_category(4)
+	check(reopened.shop.card_items.all(func(item): return item.group == "Site"), "Category filter limits the build cards")
+	reopened.shop.search.text = "Wildflower"
+	reopened.shop._rebuild()
+	check(reopened.shop.card_items.size() == 1 and reopened.shop.selected.key == "garden_decor", "Search selects the matching build")
+	reopened._choose_shop_item("garden_decor")
+	check(reopened.economy.cash == balance and not reopened.shop.visible, "Shop selection queues placement without charging")
+	var planned := Vector2i(15, 11)
+	reopened._pick_map_tile(planned)
+	check(reopened.layout.lot_index(planned) < 0 and reopened._can_confirm(), "Desktop tile preview does not build automatically")
+	reopened._confirm_tile()
+	check(reopened.layout.lot_index(planned) >= 0, "Confirmed placement adds the selected item")
 	print("Motorway Tycoon acceptance failures: ", failures)
 	quit(1 if failures else 0)
