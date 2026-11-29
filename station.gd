@@ -86,6 +86,7 @@ var web_callback: JavaScriptObject
 var controls := {}
 var touch_buttons := {}
 var overlay := Panel.new()
+var version_label: Label
 var portrait := false
 var managing := false
 var site_tools := false
@@ -960,6 +961,8 @@ func _make_ui() -> void:
 		rebinding = true, overlay)
 	_button("fullscreen", "Full screen", Rect2(30, 273, 205, 44), _toggle_fullscreen, overlay)
 	_button("close", "Done", Rect2(345, 273, 124, 44), _settings, overlay)
+	version_label = _modal_label("v%s" % ProjectSettings.get_setting("application/config/version"), Vector2(31, 320))
+	version_label.add_theme_font_size_override("font_size", 14)
 	_button("phone_home", "Station", Rect2(24, Phone.NAV_Y, 144, 62), _set_page.bind(false, false))
 	_button("phone_manage", "Manage", Rect2(332, Phone.NAV_Y, 144, 62), _set_page.bind(true, false))
 	_button("phone_ledger", "Trading", Rect2(225, 68, 116, 58), _toggle_ledger)
@@ -981,7 +984,7 @@ func _make_ui() -> void:
 		var button: Button = controls[key]
 		desktop_controls[key] = Rect2(button.position, button.size)
 
-func _modal_label(title: String, position: Vector2, heading := false) -> void:
+func _modal_label(title: String, position: Vector2, heading := false) -> Label:
 	var label := Label.new()
 	label.text = title
 	label.position = position
@@ -989,6 +992,7 @@ func _modal_label(title: String, position: Vector2, heading := false) -> void:
 	label.add_theme_font_size_override("font_size", 29 if heading else 16)
 	label.add_theme_font_override("font", HEADING_FONT if heading else BODY_FONT)
 	overlay.add_child(label)
+	return label
 
 func _refresh_ui() -> void:
 	controls.settings.show()
@@ -1075,7 +1079,8 @@ func _resize_ui() -> void:
 	if portrait and building:
 		controls.settings.position = Vector2(346, 89)
 	overlay.position = Vector2(16, 320) if portrait else Vector2(300, 158)
-	overlay.size = Vector2(468, 390) if portrait else Vector2(500, 347)
+	overlay.size = Vector2(468, 418) if portrait else Vector2(500, 347)
+	version_label.position.y = 378 if portrait else 320
 	_resize_catalogue()
 	queue_redraw()
 

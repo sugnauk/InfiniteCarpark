@@ -2,7 +2,8 @@ config_version=5
 
 [application]
 config/name="Motorway Tycoon"
-run/main_scene="res://main.tscn"
+config/version="0.3.0"
+run/main_scene="res://title_screen.tscn"
 config/features=PackedStringArray("4.3", "GL Compatibility")
 
 [display]

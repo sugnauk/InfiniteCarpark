@@ -51,3 +51,7 @@ The developed-world regression and stress fixture uses a separate data directory
 empire_data=$(mktemp -d)
 XDG_DATA_HOME="$empire_data" godot --headless --script tests/empire.gd
 ```
+
+## Release version
+
+Update `application/config/version` in `project.godot` when cutting a release. The title screen and station settings display this value. The station save schema is versioned separately.
