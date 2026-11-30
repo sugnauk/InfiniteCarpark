@@ -1,6 +1,9 @@
 extends RefCounted
 
 const START_CENTS := 6000
+const STARTER_PRICES := {"parking": 900, "fuel": 1700, "convenience": 1700, "coffee": 1300, "bakery": 700}
+const STARTER_FITOUT_PRICES := {"convenience": 300, "coffee": 400, "bakery": 500}
+const STARTER_FITOUT_DEMAND := 0.5
 const PASSIVE_DEMAND := 4.0
 const SIGNS := {
 	"petrol": {"label": "Petrol", "extra_demand": 4.0, "cost": 0},
@@ -12,10 +15,12 @@ const ADMISSIONS_PER_BAY := 4.0 / 3.0
 const VISIT_PARKED_AT := 4.0
 const VISIT_LEAVES_AT := 6.0
 const VISIT_ENDS_AT := 12.0
+const TRADING_MINUTE := 60.0
+const PAYOUT_SECONDS := 30.0
 const OFFLINE_PRODUCTIVITY := 0.05
 const ABANDONMENTS_PER_HOUR := 0.8
 const FACILITIES := {
-	"fuel": {"label": "Pump upgrade", "share": 0.65, "capacity": 4.0, "net": 300, "cost": 9000, "upgrade_capacity": 5.0},
+	"fuel": {"label": "Pump upgrade", "share": 0.65, "capacity": 4.0, "net": 300, "cost": STARTER_PRICES.fuel, "upgrade_capacity": 5.0},
 	"coffee": {"label": "Bean There", "share": 0.45, "capacity": 3.0, "net": 200, "cost": 12000},
 	"groceries": {"label": "Aisle Be Back", "share": 0.30, "capacity": 2.0, "net": 350, "cost": 15500},
 	"fast_food": {"label": "Cluck Lane", "share": 0.38, "capacity": 3.0, "net": 280, "cost": 18500},

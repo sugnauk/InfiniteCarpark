@@ -1,6 +1,7 @@
 extends SceneTree
 
 const Economy = preload("res://economy.gd")
+const Balance = preload("res://balance.gd")
 var failures := 0
 
 func _initialize() -> void:
@@ -21,13 +22,27 @@ func _run() -> void:
 	model.advance(4.0, false)
 	check(model.cash == 6000, "Parking and approaching the petrol till do not earn income")
 	model.advance(0.9, false)
-	check(model.cash == 6300, "A completed petrol sale adds exactly £3")
-	model.advance(21.6, false)
-	check(model.lifetime_customers == 2 and model.cash == 6300, "A driver who leaves without buying pays nothing")
+	check(model.cash == 6000 and model.minute_income == 300, "A completed sale adds £3 to the minute payout")
+	var payments := []
+	model.payout_paid.connect(func(cents: int): payments.append(cents))
+	model.advance(21.5, false)
+	check(model.minute_cars == 2 and model.minute_income == 300, "A driver who leaves without buying adds only to the car count")
+	check(model.cash == 6000 and payments.is_empty(), "The wallet stays unchanged just before the first 30-second payout")
+	model.advance(0.1, false)
+	check(model.cash == 6300 and payments == [300] and model.minute_cars == 2, "The first payout adds completed sales and keeps the minute's car count")
+	var starter_total := 0
+	for price: int in Balance.STARTER_PRICES.values():
+		starter_total += price
+	check(starter_total == model.cash, "The first passive payout and starting wallet cover all five starter offers")
 	active.advance(30.0, true)
-	check(active.cash - model.cash == 300, "A fresh 30-second hold produces one more completed petrol sale")
-	model.advance(210.0, false)
-	check(model.buy("fuel") and model.levels.fuel == 2, "Four passive minutes fund the pump")
+	check(active.minute_cars == 4 and active.cash - model.cash == 300, "Spinning attracts two more cars and produces one extra sale in 30 seconds")
+	model.advance(29.9, false)
+	check(model.cash == 6300 and payments == [300], "The wallet stays unchanged just before the full minute")
+	model.advance(0.1, false)
+	check(model.cash == 6900 and payments == [300, 600] and model.last_minute_cars == 4, "The full minute reports four cars and pays its remaining sales")
+	active.advance(30.0, true)
+	check(active.cash == 7200 and active.minute_cars == 0, "A full minute spinning pays four actual sales and starts a new count")
+	check(model.buy("fuel") and model.levels.fuel == 2, "The starter pump can be bought without spinning")
 	model = Economy.new()
 	model.bays = 3
 	check(is_equal_approx(model.earnings(false), 780.0) and is_equal_approx(model.earnings(true), 780.0), "Three bays cap both states")
@@ -36,6 +51,8 @@ func _run() -> void:
 	check(model.earnings(false) == 0 and model.earnings(true) == 0 and model.constraint().contains("bays"), "Zero bays close both states")
 	model.exit_open = false
 	check(model.constraint() == "Exit blocked", "Blocked exit is reported")
+	model.advance(60.0, true)
+	check(model.cash == 6000 and model.lifetime_customers == 0, "A closed station earns zero even when a full minute elapses")
 
 	model = Economy.new()
 	check(model.settle_offline(28800.0) == 18600, "Overnight settlement completes 62 whole £3 petrol sales")
@@ -75,13 +92,15 @@ func _run() -> void:
 	basket.levels.coffee = 1
 	basket.purchase_progress = {"motorist": {"coffee": 0.75}}
 	basket.advance(6.5, true)
-	check(basket.visits.size() == 1 and basket.visits[0].basket.size() == 2 and basket.cash == 6300, "One visit can ring up petrol and coffee at separate tills")
+	check(basket.visits.size() == 1 and basket.visits[0].basket.size() == 2 and basket.minute_income == 300, "One visit can ring up petrol and coffee at separate tills")
 	var resumed_basket := Economy.new()
 	resumed_basket.restore(JSON.parse_string(JSON.stringify(basket.snapshot())))
 	resumed_basket.exit_open = false
 	var pending_receipt := resumed_basket.offline_report(1.0)
-	check(pending_receipt.earnings == 200 and pending_receipt.sales.coffee == 1, "An admitted driver completes their remaining checkout once after reload")
-	check(resumed_basket.offline_report(5.0).earnings == 0 and resumed_basket.cash == 6500, "Already completed checkouts are never credited again")
+	check(pending_receipt.earnings == 0 and resumed_basket.minute_income == 500, "A driver's remaining sale joins the same pending payout across reload")
+	check(resumed_basket.offline_report(5.0).earnings == 0 and resumed_basket.cash == 6000, "Absence does not collect or repeat queued foreground sales")
+	resumed_basket.advance(23.5, false)
+	check(resumed_basket.cash == 6500 and resumed_basket.minute_income == 0, "The resumed half-minute pays both sales once")
 	var frame_steps := Economy.new()
 	var long_steps := Economy.new()
 	for index in range(16):
@@ -89,11 +108,21 @@ func _run() -> void:
 		long_steps.advance(3.0, spinning)
 		for frame in range(30):
 			frame_steps.advance(0.1, spinning)
-	check(frame_steps.cash == long_steps.cash and frame_steps.lifetime_customers == long_steps.lifetime_customers, "Sale totals are independent of frame size across sign changes")
+	check(frame_steps.minute_income == long_steps.minute_income and frame_steps.minute_cars == long_steps.minute_cars, "Pending sales and cars are independent of frame size across sign changes")
 
 	var station = load("res://main.tscn").instantiate()
 	root.add_child(station)
 	station.has_focus = true
+	check(station._cost("parking") == Balance.STARTER_PRICES.parking and station._free_parking() == 12, "A fresh station shows 12 bays and the first expansion price")
+	station._open_catalogue("setup")
+	check(station.catalogue_entries.size() == 5, "The setup panel offers five working steps")
+	station._pick_catalogue(0)
+	check(station.catalogue_mode == "parking" and station.catalogue_entries.size() == 4, "Parking office lists the expansion and three starter rows")
+	station._close_catalogue()
+	station._open_starter_shop()
+	check(station.shop.card_items.size() == 5 and station.building, "The starter gallery shows all five one-time offers")
+	station._close_shop()
+	station._set_page(false, false)
 	station._pointer(Vector2(750, 520), "touch0", true, false)
 	station._spin_input("key", true)
 	station._pointer(Vector2(100, 100), "touch0", false, false)
@@ -222,6 +251,15 @@ func _run() -> void:
 	check(not reopened.layout.roads.has(road_cell), "Undo restores the prior road tile")
 	reopened._pin_build("ev")
 	check(reopened._station_goal().title == "Pinned investment", "Pinned builds replace the default investment goal")
+	var cafe_index: int = reopened.layout.lot_index(Vector2i(10, 2))
+	var cafe: Dictionary = reopened.layout.lots[cafe_index]
+	check(reopened._tier_cost(cafe) == 400, "The first cafe gets a £4 starter fit-out")
+	var previous_pull: float = reopened.economy.destination_pull
+	reopened.project_index = cafe_index
+	reopened._open_catalogue("inspector")
+	reopened._upgrade_lot()
+	reopened._upgrade_lot()
+	check(cafe.tier == 2 and is_equal_approx(reopened.economy.destination_pull - previous_pull, 0.5), "A starter fit-out adds visible traffic demand")
 	var camera = preload("res://station_camera.gd").new()
 	camera.zoom(2.0, Vector2(19, 20), Vector2(50, 50))
 	check(is_equal_approx(camera.magnification, 2.0), "Camera can zoom independently of the model")

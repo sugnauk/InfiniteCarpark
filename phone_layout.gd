@@ -21,6 +21,8 @@ const CONTROLS := {
 	"phone_prev": Rect2(24, 89, 96, 61),
 	"phone_plot": Rect2(128, 89, 97, 61),
 	"focus_map": Rect2(342, 255, 140, 48),
+	"carpark": Rect2(123, 68, 128, 58),
+	"setup": Rect2(261, 68, 77, 58),
 	"follow_car": Rect2(284, 552, 185, 47),
 	"bottleneck": Rect2(18, 253, 315, 48),
 	"receipt_detail": Rect2(330, 623, 137, 44),
