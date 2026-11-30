@@ -2,6 +2,7 @@ extends SceneTree
 
 const Economy = preload("res://economy.gd")
 const Balance = preload("res://balance.gd")
+const SpinnerGesture = preload("res://spinner_gesture.gd")
 var failures := 0
 
 func _initialize() -> void:
@@ -110,6 +111,35 @@ func _run() -> void:
 			frame_steps.advance(0.1, spinning)
 	check(frame_steps.minute_income == long_steps.minute_income and frame_steps.minute_cars == long_steps.minute_cars, "Pending sales and cars are independent of frame size across sign changes")
 
+	var clockwise := SpinnerGesture.new()
+	var anticlockwise := SpinnerGesture.new()
+	clockwise.begin("mouse", Vector2(44, 0), 0.0, 0.0)
+	anticlockwise.begin("touch0", Vector2(44, 0), 0.0, 0.0)
+	for step in range(1, 13):
+		var angle := step * TAU / 12.0
+		clockwise.drag(Vector2.from_angle(angle) * 44.0, step * 0.05)
+		anticlockwise.drag(Vector2.from_angle(-angle) * 44.0, step * 0.05)
+		clockwise.advance(0.05)
+		anticlockwise.advance(0.05)
+	check(clockwise.roll > 5.0 and anticlockwise.roll < -5.0, "Both circle directions directly turn the board")
+	check(clockwise.direction_label() == "Clockwise" and anticlockwise.direction_label() == "Anticlockwise", "Rotation direction is reported on the control")
+	var slow := SpinnerGesture.new()
+	slow.begin("touch0", Vector2(44, 0), 0.0, 0.0)
+	for step in range(1, 13):
+		slow.drag(Vector2.from_angle(step * TAU / 12.0) * 44.0, step * 0.4)
+		slow.advance(0.4)
+		if step == 2:
+			check(slow.roll < 1.0 and slow.direction == 1, "A slow circle follows the distance traced so far")
+	check(slow.roll > 5.0, "Widely spaced drag samples still complete the slow circle")
+	for step in range(1, 7):
+		clockwise.drag(Vector2.from_angle(-step * TAU / 12.0) * 44.0, 0.6 + step * 0.04)
+		clockwise.advance(0.04)
+	check(clockwise.roll < 4.0 and clockwise.direction < 0, "Mid-gesture reversal turns the sign back")
+	clockwise.advance(1.0)
+	var still_roll := clockwise.roll
+	clockwise.advance(1.0)
+	check(is_equal_approx(clockwise.roll, still_roll) and clockwise.blend == 1.0, "A steered sign settles when the pointer is still")
+
 	var station = load("res://main.tscn").instantiate()
 	root.add_child(station)
 	station.has_focus = true
@@ -123,18 +153,27 @@ func _run() -> void:
 	check(station.shop.card_items.size() == 5 and station.building, "The starter gallery shows all five one-time offers")
 	station._close_shop()
 	station._set_page(false, false)
-	station._pointer(Vector2(750, 520), "touch0", true, false)
+	var spin_point: Vector2 = (preload("res://phone_layout.gd").SPIN if station.portrait else station.SPIN_AREA).get_center()
+	station._pointer(spin_point, "touch0", true, false)
+	var drag := InputEventScreenDrag.new()
+	drag.index = 1
+	drag.position = station.to_global(spin_point + Vector2(-50, 0))
+	station._input(drag)
+	check(not station.sign_gesture.moved, "A second finger cannot steer the captured gesture")
+	drag.index = 0
+	station._input(drag)
+	check(station.sign_gesture.label() == "Left sweep" and station.camera.touches.is_empty(), "A captured drag steers the sign without panning")
 	station._spin_input("key", true)
 	station._pointer(Vector2(100, 100), "touch0", false, false)
-	check(station.hold.active, "Overlapping input keeps one hold")
+	check(station.hold.active and station.sign_gesture.source.is_empty(), "Overlapping input keeps one hold and releases only pointer steering")
 	await create_timer(2.0).timeout
 	station._advance()
 	check(station.cars.any(func(car): return car.visit), "First visitor responds within seconds")
 	station._spin_input("key", false)
 	check(not station.hold.active and station.cars.any(func(car): return car.visit), "Releasing preserves committed arrivals")
-	station._pointer(Vector2(750, 520), "touch0", true, false)
+	station._pointer(spin_point, "touch0", true, false)
 	station._pointer(Vector2.ZERO, "touch0", false, true)
-	check(not station.hold.active, "Touch cancellation lowers sign")
+	check(not station.hold.active and station.sign_gesture.source.is_empty(), "Touch cancellation lowers the sign and clears steering")
 	station._spin_input("key", true)
 	station._change_mode()
 	station._pointer(Vector2(750, 520), "mouse", true, false)
@@ -152,6 +191,20 @@ func _run() -> void:
 	station._spin_input("key", true)
 	station._spin_input("key", false)
 	check(station.hold.active, "Toggle stays active on release")
+	station._pointer(spin_point, "mouse", true, false)
+	var sweep := InputEventMouseMotion.new()
+	var lift_point := spin_point + Vector2(0, -50)
+	sweep.position = station.to_global(lift_point)
+	sweep.button_mask = MOUSE_BUTTON_MASK_LEFT
+	station._input(sweep)
+	check(station.sign_gesture.label() == "High lift", "Mouse movement drives the lift while toggle spinning is active")
+	station._pointer(lift_point, "mouse", false, false)
+	check(station.hold.active and station.sign_gesture.source.is_empty(), "A toggle drag leaves spinning on")
+	station._pointer(spin_point, "mouse", true, false)
+	station._pointer(spin_point, "mouse", false, false)
+	check(not station.hold.active, "A toggle tap stops spinning")
+	station._spin_input("key", true)
+	station._spin_input("key", false)
 	station._set_visible(false)
 	station.economy = Economy.new()
 	check(not station.hold.active, "Hiding clears toggle too")
