@@ -4,6 +4,7 @@ signal vehicle_abandoned
 signal vehicles_recovered(connected: int, disconnected: int)
 signal customer_arrived(visit: Dictionary)
 signal sale_completed(visit_id: int, business: String, cents: int)
+signal payout_paid(cents: int)
 
 const B = preload("res://balance.gd")
 const D = preload("res://development.gd")
@@ -66,6 +67,10 @@ var purchase_progress := {}
 var offline_purchase_progress := {}
 var network_order_progress := 0.0
 var offline_network_order_progress := 0.0
+var minute_seconds := 0.0
+var minute_cars := 0
+var last_minute_cars := -1
+var minute_income := 0
 
 func _init() -> void:
 	for kind: String in D.CATALOGUE:
@@ -366,7 +371,7 @@ func _trade(seconds: float, spinning: bool, offline: bool, report: Dictionary) -
 			for key: String in shares:
 				completed[key] = float(first_basket[key]) + (count - 1) * float(shares[key])
 			for purchase in _purchases(visitor, completed, offline_purchase_progress, 0.0):
-				_credit_sale(-1, purchase.kind, purchase.cents, report, purchase.count)
+				_credit_offline_sales(purchase.kind, purchase.cents, purchase.count, report)
 		else:
 			var gap := 60.0 / rate
 			for index in range(count):
@@ -440,6 +445,7 @@ func _record_customers(count: int) -> void:
 func _admit_visitor(visitor: String, shares: Dictionary, spinning: bool) -> void:
 	var prior := discoveries.size()
 	_record_customers(1)
+	minute_cars += 1
 	next_visit_id += 1
 	var visit := {
 		"id": next_visit_id, "kind": visitor, "responded": spinning,
@@ -453,7 +459,7 @@ func _admit_visitor(visitor: String, shares: Dictionary, spinning: bool) -> void
 static func sale_time(index: int, count: int) -> float:
 	return lerpf(B.VISIT_PARKED_AT, B.VISIT_LEAVES_AT, float(index + 1) / (count + 1))
 
-func _finish_visits(seconds: float, report := {}) -> void:
+func _finish_visits(seconds: float, announce_sales := true) -> void:
 	for visit in visits:
 		visit.age = float(visit.age) + seconds
 		var basket: Array = visit.basket
@@ -461,7 +467,7 @@ func _finish_visits(seconds: float, report := {}) -> void:
 			var purchase: Dictionary = basket[visit.next_purchase]
 			visit.next_purchase += 1
 			visit.spent += int(purchase.cents)
-			_credit_sale(visit.id, purchase.kind, purchase.cents, report)
+			_queue_sale(visit.id, purchase.kind, purchase.cents, announce_sales)
 	while not visits.is_empty() and float(visits[0].age) >= B.VISIT_ENDS_AT:
 		visits.pop_front()
 
@@ -476,17 +482,34 @@ func _trade_network(minutes: float, offline: bool, report: Dictionary) -> void:
 		network_order_progress = maxf(0.0, progress - orders)
 	if orders > 0:
 		for index in range(network_sites):
-			_credit_sale(-1, "enterprise", _network_sale_price(index), report, orders)
+			var price := _network_sale_price(index)
+			if offline:
+				_credit_offline_sales("enterprise", price, orders, report)
+			else:
+				_queue_sale(-1, "enterprise", price * orders)
 
-func _credit_sale(visit_id: int, business: String, cents: int, report: Dictionary, count := 1) -> void:
+func _queue_sale(visit_id: int, business: String, cents: int, announce := true) -> void:
+	minute_income += cents
+	if announce:
+		sale_completed.emit(visit_id, business, cents)
+
+func _credit_offline_sales(business: String, cents: int, count: int, report: Dictionary) -> void:
 	var total := cents * count
 	cash += total
 	lifetime_revenue += total
-	if report.is_empty():
-		sale_completed.emit(visit_id, business, total)
-	else:
-		report.income[business] = int(report.income.get(business, 0)) + total
-		report.sales[business] = int(report.sales.get(business, 0)) + count
+	report.income[business] = int(report.income.get(business, 0)) + total
+	report.sales[business] = int(report.sales.get(business, 0)) + count
+
+func seconds_to_payout() -> float:
+	var target := B.PAYOUT_SECONDS if minute_seconds < B.PAYOUT_SECONDS else B.TRADING_MINUTE
+	return target - minute_seconds
+
+func _pay_sales() -> void:
+	var total := minute_income
+	cash += total
+	lifetime_revenue += total
+	minute_income = 0
+	payout_paid.emit(total)
 
 func _record_daily(seconds: float) -> void:
 	current_hour_seconds += seconds
@@ -518,7 +541,7 @@ func offline_report(seconds: float) -> Dictionary:
 	var before_cash := cash
 	var before_customers := lifetime_customers
 	var prior_discoveries := discoveries.keys()
-	_finish_visits(report.seconds, report)
+	_finish_visits(report.seconds, false)
 	_run_intervals(report.seconds, false, true, report)
 	report.earnings = cash - before_cash
 	report.customers = lifetime_customers - before_customers
@@ -540,7 +563,9 @@ func _run_intervals(seconds: float, spinning: bool, offline: bool, report := {})
 		var until_recovery := maxf(0.0, shift - recovery_seconds) if shift > 0.0 and abandoned > 0 else INF
 		var until_campaign := campaign_remaining if not offline and campaign_remaining > 0.0 else INF
 		var until_event := _next_event_boundary(spinning) if not offline else INF
+		var until_payout := seconds_to_payout() if not offline else INF
 		var elapsed := minf(remaining, minf(until_event, minf(until_abandoned, minf(until_recovery, until_campaign))))
+		elapsed = minf(elapsed, until_payout)
 		if offline:
 			elapsed = minf(elapsed, 3600.0 - current_hour_seconds)
 		if offline and report.congestion_at < 0.0 and motorist_arrivals(false, false) < minf(motorist_demand(false, false), bays * B.ADMISSIONS_PER_BAY) and entrance_open and exit_open and road_connected:
@@ -549,6 +574,15 @@ func _run_intervals(seconds: float, spinning: bool, offline: bool, report := {})
 		remaining -= elapsed
 		if not offline:
 			campaign_remaining = maxf(0.0, campaign_remaining - elapsed)
+			minute_seconds += elapsed
+			if until_payout <= elapsed + 0.000000001:
+				if minute_seconds >= B.TRADING_MINUTE - 0.000000001:
+					last_minute_cars = minute_cars
+					minute_cars = 0
+					minute_seconds = 0.0
+				else:
+					minute_seconds = B.PAYOUT_SECONDS
+				_pay_sales()
 		if until_recovery != INF:
 			recovery_seconds += elapsed
 		if until_recovery <= elapsed:
@@ -640,6 +674,7 @@ func snapshot() -> Dictionary:
 		"arrival_baskets": arrival_baskets.duplicate(true), "offline_arrival_baskets": offline_arrival_baskets.duplicate(true),
 		"purchase_progress": purchase_progress.duplicate(true), "offline_purchase_progress": offline_purchase_progress.duplicate(true),
 		"network_order_progress": network_order_progress, "offline_network_order_progress": offline_network_order_progress,
+		"minute_seconds": minute_seconds, "minute_cars": minute_cars, "last_minute_cars": last_minute_cars, "minute_income": str(minute_income),
 	}
 
 func restore(data: Dictionary) -> void:
@@ -672,6 +707,10 @@ func restore(data: Dictionary) -> void:
 	offline_purchase_progress = data.get("offline_purchase_progress", {}).duplicate(true)
 	network_order_progress = float(data.get("network_order_progress", 0.0))
 	offline_network_order_progress = float(data.get("offline_network_order_progress", 0.0))
+	minute_seconds = clampf(float(data.get("minute_seconds", 0.0)), 0.0, B.TRADING_MINUTE)
+	minute_cars = maxi(0, int(data.get("minute_cars", 0)))
+	last_minute_cars = maxi(-1, int(data.get("last_minute_cars", -1)))
+	minute_income = maxi(0, int(data.get("minute_income", 0)))
 	ownership.clear()
 	for key in data.get("ownership", {}):
 		if businesses.has(key):

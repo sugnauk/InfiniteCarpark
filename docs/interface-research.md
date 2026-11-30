@@ -20,3 +20,11 @@ Reviewed public game implementations and navigation guidance before redesigning 
 7. Present a next investment target between receipts. Show the actual shortfall, keep discovery messages concise, and keep the return receipt and Tow all action visible when they are relevant.
 8. Expose the full business ledger from Manage. Each entry can be inspected for sales, available capacity and demand. Long station inventories stay accessible beyond the dashboard's first few rows.
 9. Verify new and continuing sessions, touch selection and cancellation, desktop keyboard and mouse, placement, starter balance, old save data and developed commercial saves before release.
+
+## Forecourt and starter shop
+
+- OpenTTD links station locations with capacity and operating information. The parking office uses a live summary, rows that locate each parking area, and a towing action. The alignment grid appears during construction. [OpenTTD station windows](https://github.com/OpenTTD/OpenTTD/blob/master/src/station_gui.cpp)
+- Mindustry groups build tiles by category in a scrollable gallery. Motorway Tycoon uses an illustrated gallery, a Starter offers filter, and a detail panel with an affordability bar. [Mindustry placement controls](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/ui/fragments/PlacementFragment.java)
+- Godot illustrates how scaling affects pixel art. The map and gallery use nearest-neighbour sampling for sprites in both portrait and landscape. [Godot’s multiple-resolution guide](https://docs.godotengine.org/en/stable/tutorials/rendering/multiple_resolutions.html)
+
+The optional Setup panel links straight to the relevant controls. The five one-time starter offers cost £63 together. With a £60 wallet and the first completed petrol sale in the 30-second payout, a fresh station can fund all five with the sign down. The first fit-out for each of the three starter shops costs £3–£5 and adds capacity and 0.5 cars/min of demand.
