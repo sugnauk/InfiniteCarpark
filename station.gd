@@ -6,6 +6,7 @@ const StationCamera = preload("res://station_camera.gd")
 const Forecourt = preload("res://forecourt_art.gd")
 const BuildShop = preload("res://build_shop.gd")
 const Spinner = preload("res://spinner_performance.gd")
+const SpinnerGesture = preload("res://spinner_gesture.gd")
 const Phone = preload("res://phone_layout.gd")
 const Economy = preload("res://economy.gd")
 const Layout = preload("res://layout.gd")
@@ -84,6 +85,7 @@ var next_car_color: Color = PALETTE[2]
 var clock := 0.0
 var lift := 0.0
 var routine_time := 0.0
+var sign_gesture := SpinnerGesture.new()
 var cars: Array[Dictionary] = []
 var next_bay := 0
 var notice := ""
@@ -188,10 +190,11 @@ func _process(delta: float) -> void:
 	_advance()
 	var target := 1.0 if hold.active else 0.0
 	lift = target if reduced_motion else move_toward(lift, target, delta * (8.0 if hold.active else 5.0))
+	sign_gesture.advance(delta)
 	if foreground and hold.active and not reduced_motion:
 		var prior_routine := routine_time
 		routine_time += delta * (1.0 + 0.09 * B.SIGN_ORDER.find(economy.sign_message))
-		if fposmod(prior_routine, Spinner.CYCLE) < 6.76 and fposmod(routine_time, Spinner.CYCLE) >= 6.76:
+		if sign_gesture.blend < 0.25 and fposmod(prior_routine, Spinner.CYCLE) < 6.76 and fposmod(routine_time, Spinner.CYCLE) >= 6.76:
 			audio.play_cue("catch")
 	elif lift <= 0.0:
 		routine_time = 0.0
@@ -226,6 +229,7 @@ func _advance() -> void:
 func _cancel_hold() -> void:
 	_advance()
 	hold.cancel()
+	sign_gesture.reset()
 	touch_buttons.clear()
 	shop.cancel_touch()
 	camera.cancel_gesture()
@@ -421,6 +425,16 @@ func _input(event: InputEvent) -> void:
 			_spin_input("key", event.is_pressed())
 			get_viewport().set_input_as_handled()
 		return
+	if event is InputEventScreenDrag and _drag_sign(to_local(event.position), "touch%d" % event.index):
+		get_viewport().set_input_as_handled()
+		return
+	if event is InputEventMouseMotion and sign_gesture.source == "mouse":
+		if event.button_mask & MOUSE_BUTTON_MASK_LEFT:
+			_drag_sign(to_local(event.position), "mouse")
+		else:
+			_pointer(to_local(event.position), "mouse", false, false)
+		get_viewport().set_input_as_handled()
+		return
 	if _camera_input(event):
 		get_viewport().set_input_as_handled()
 		return
@@ -452,6 +466,16 @@ func _pointer(point: Vector2, source: String, pressed: bool, cancelled: bool) ->
 					get_viewport().set_input_as_handled()
 					return
 	if not pressed:
+		if sign_gesture.source == source:
+			_drag_sign(point, source)
+			var stop := sign_gesture.stop_on_tap and not sign_gesture.moved
+			sign_gesture.end()
+			if stop:
+				_spin_input(source, true)
+			if hold.sources.has(source):
+				_spin_input(source, false)
+			get_viewport().set_input_as_handled()
+			return
 		if hold.sources.has(source):
 			_spin_input(source, false)
 			get_viewport().set_input_as_handled()
@@ -471,8 +495,19 @@ func _pointer(point: Vector2, source: String, pressed: bool, cancelled: bool) ->
 	var scene_point := _station_world().affine_inverse() * point
 	if (_camera_area().has_point(point) and not _over_button(point) and CHARACTER_AREA.has_point(scene_point)) or (Phone.SPIN if portrait else SPIN_AREA).has_point(point):
 		focused = true
-		_spin_input(source, true)
+		var stop_on_tap := hold.toggle and hold.active and hold.sources.is_empty()
+		if not stop_on_tap:
+			_spin_input(source, true)
+		if hold.active and sign_gesture.source.is_empty():
+			camera.cancel_gesture()
+			sign_gesture.begin(source, point, Time.get_ticks_usec() / 1_000_000.0, Spinner.board_roll(routine_time), stop_on_tap)
 		get_viewport().set_input_as_handled()
+
+func _drag_sign(point: Vector2, source: String) -> bool:
+	if not hold.active or sign_gesture.source != source:
+		return false
+	sign_gesture.drag(point, Time.get_ticks_usec() / 1_000_000.0)
+	return true
 
 func _spin_input(source: String, pressed: bool) -> void:
 	if pressed and (building or managing or shop.visible or settings_open or not catalogue_mode.is_empty() or not foreground or not has_focus):
@@ -483,6 +518,8 @@ func _spin_input(source: String, pressed: bool) -> void:
 		hold.press(source)
 	else:
 		hold.release(source)
+	if not hold.active:
+		sign_gesture.end()
 
 func _change_mode() -> void:
 	_set_page(false, not building)
@@ -1477,7 +1514,9 @@ func _draw_roadside_hud() -> void:
 	_hud_panel(SPIN_AREA, Color("#f8dc95") if hold.active else Color("#e6b773"), Color("#e0e6a8") if focused else Color("#aa744b"))
 	draw_texture_rect(UI_ICONS.spin, Rect2(698, 508, 35, 35), false)
 	var title := _spin_label(false)
-	_heading(title, 744, 534, 23, BROWN)
+	var hint := _spin_hint()
+	_heading(title, 744, 534 if hint.is_empty() else 525, 23, BROWN)
+	_hud_text(hint, 745, 548, 13, 227, BROWN)
 	_draw_discovery(Rect2(565, 414, 296, 39))
 	_draw_visit_panel(Rect2(43, 416, 503, 39), false)
 	var key := OS.get_keycode_string(input_binding)
@@ -1502,7 +1541,7 @@ func _barrier(point: Vector2) -> void:
 
 func _draw_character() -> void:
 	var tier := B.SIGN_ORDER.find(economy.sign_message)
-	Spinner.render(self, world_transform, routine_time, lift, economy.outfit, tier, B.SIGNS[economy.sign_message].label, reduced_motion, focused)
+	Spinner.render(self, world_transform, routine_time, lift, economy.outfit, tier, B.SIGNS[economy.sign_message].label, reduced_motion, focused, sign_gesture)
 
 func _car_position(t: float, visit: bool, bay: Vector2) -> Vector2:
 	if not visit:
@@ -1846,7 +1885,9 @@ func _draw_phone_station() -> void:
 	_hud_panel(Phone.SPIN, Color("#f8dc95") if hold.active else Color("#e6b773"), Color("#e0e6a8") if focused else Color("#aa744b"))
 	draw_texture_rect(UI_ICONS.spin, Rect2(51, 852, 38, 38), false)
 	var action := _spin_label(true)
-	_heading(action, 113, 883, 33, BROWN)
+	var hint := _spin_hint()
+	_heading(action, 113, 883 if hint.is_empty() else 870, 33, BROWN)
+	_hud_text(hint, 114, 898, 17, 342, BROWN)
 
 func _draw_phone_build() -> void:
 	var zone := _phone_grid_zone()
@@ -2043,7 +2084,7 @@ func _catalogue_update() -> void:
 			catalogue_note.text = "Start with a working petrol stop and £60. Five one-time offers cost £63 together."
 			catalogue_entries.assign([
 				{"key": "parking", "text": "Check the bays in the parking office", "art": "parking"},
-				{"key": "sign", "text": "Flag down a car with the fuel sign", "art": "crew"},
+				{"key": "sign", "text": "Hold the sign and drag to steer", "art": "crew"},
 				{"key": "trading", "text": "See how sales turn into payouts", "art": "fuel"},
 				{"key": "shop", "text": "Browse five starter offers", "art": "convenience"},
 				{"key": "controls", "text": "Set up controls and motion", "art": "gantry"},
@@ -2324,10 +2365,18 @@ func _portfolio_invest(action: String, brand: String, label: String) -> void:
 
 func _spin_label(touch: bool) -> String:
 	if hold.active:
-		return "Spinning sign" if reduced_motion else Spinner.TRICKS[Spinner.trick_index(routine_time)]
+		if reduced_motion:
+			return "Spinning sign"
+		var steered := sign_gesture.label()
+		return Spinner.TRICKS[Spinner.trick_index(routine_time)] if steered.is_empty() else steered
 	if hold.toggle:
 		return "Tap to spin" if touch else "Press to spin"
 	return "Hold to spin"
+
+func _spin_hint() -> String:
+	if not hold.active or reduced_motion:
+		return ""
+	return "Drag in circles to steer" if sign_gesture.label().is_empty() else sign_gesture.direction_label()
 
 func _open_shop() -> void:
 	_cancel_hold()
@@ -2663,7 +2712,7 @@ func _over_button(point: Vector2) -> bool:
 	return false
 
 func _camera_input(event: InputEvent) -> bool:
-	if building or managing or settings_open or not foreground or not has_focus or not catalogue_mode.is_empty():
+	if building or managing or settings_open or not foreground or not has_focus or not catalogue_mode.is_empty() or not sign_gesture.source.is_empty():
 		return false
 	if event is InputEventScreenDrag and camera.touches.has(event.index):
 		follow_enabled = false
